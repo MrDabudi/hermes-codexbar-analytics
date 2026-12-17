@@ -49,9 +49,19 @@ jobs:
           tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$RUNNER_TEMP" actionlint
           "$RUNNER_TEMP/actionlint" -color
       - name: Штатные проверки и браузер с Rust
+        # UID 0 с cap_drop=ALL не обходит DAC у checkout Linux-runner.
+        # Готовим только новые игнорируемые каталоги вывода, не меняя исходники.
         env:
           TMPDIR: ${{ runner.temp }}
-        run: bash scripts/check.sh
+        run: |
+          test -d frontend
+          test ! -L frontend
+          test ! -e frontend/dist
+          test ! -L frontend/dist
+          test ! -e frontend/test-results
+          test ! -L frontend/test-results
+          sudo install -d -o 0 -g 0 -m 0755 frontend/dist frontend/test-results
+          bash scripts/check.sh
       - name: Отчёт Docker на синтетической базе
         env:
           TMPDIR: ${{ runner.temp }}
