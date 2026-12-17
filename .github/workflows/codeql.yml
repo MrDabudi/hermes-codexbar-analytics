@@ -1,0 +1,60 @@
+name: CodeQL
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, edited]
+  workflow_call:
+  schedule:
+    - cron: '23 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codeql-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  analyze:
+    # Вызов из CI для изменений .github/ проверяет только Actions и Python.
+    if: >-
+      github.event_name != 'pull_request' ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+       (github.base_ref == 'integration' || github.head_ref == 'integration'))
+    name: CodeQL (${{ matrix.language }})
+    runs-on: ${{ matrix.language == 'swift' && 'macos-26' || 'ubuntu-24.04' }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: ${{ fromJSON(github.base_ref == 'integration' && '["actions","python"]' || '["actions","c-cpp","javascript-typescript","python","rust","swift"]') }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Инициализировать анализ
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.language == 'swift' && 'manual' || 'none' }}
+          queries: security-extended
+          config: |
+            threat-models: local
+      - name: Собрать единственный Swift-помощник без запуска
+        if: matrix.language == 'swift'
+        run: |
+          xcrun swiftc -disallow-use-new-driver -target arm64-apple-macosx14.0 -O \
+            -module-cache-path "$RUNNER_TEMP/codeql-swift-module-cache" \
+            backend/macos/confirm-owner.swift -o "$RUNNER_TEMP/confirm-owner-codeql"
+      - name: Проанализировать и загрузить результаты
+        uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          category: /language:${{ matrix.language }}
+          upload-database: false
