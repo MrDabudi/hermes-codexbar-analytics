@@ -2,9 +2,11 @@ name: CodeQL
 
 on:
   push:
-    branches: [main, integration, 'dev/**']
+    branches: [main]
   pull_request:
-    branches: [main, integration]
+    branches: [main]
+    types: [opened, synchronize, reopened, edited]
+  workflow_call:
   schedule:
     - cron: '23 6 * * 1'
   workflow_dispatch:
@@ -13,13 +15,19 @@ permissions:
   contents: read
 
 concurrency:
-  group: codeql-${{ github.event.pull_request.number || github.ref }}
+  group: codeql-${{ github.event.action == 'edited' && !github.event.changes.base && github.run_id || github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   analyze:
+    # Вызов из CI для изменений .github/ проверяет только Actions и Python.
+    if: >-
+      github.event_name != 'pull_request' ||
+      ((github.event.action != 'edited' || github.event.changes.base) &&
+       github.event.pull_request.head.repo.full_name == github.repository &&
+       (github.base_ref == 'integration' || github.head_ref == 'integration'))
     name: CodeQL (${{ matrix.language }})
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.language == 'swift' && 'macos-26' || 'ubuntu-24.04' }}
     timeout-minutes: 30
     permissions:
       contents: read
@@ -27,25 +35,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - language: actions
-            os: ubuntu-24.04
-            build-mode: none
-          - language: c-cpp
-            os: ubuntu-24.04
-            build-mode: none
-          - language: javascript-typescript
-            os: ubuntu-24.04
-            build-mode: none
-          - language: python
-            os: ubuntu-24.04
-            build-mode: none
-          - language: rust
-            os: ubuntu-24.04
-            build-mode: none
-          - language: swift
-            os: macos-26
-            build-mode: manual
+        language: ${{ fromJSON(github.base_ref == 'integration' && '["actions","python"]' || '["actions","c-cpp","javascript-typescript","python","rust","swift"]') }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -54,7 +44,7 @@ jobs:
         uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           languages: ${{ matrix.language }}
-          build-mode: ${{ matrix.build-mode }}
+          build-mode: ${{ matrix.language == 'swift' && 'manual' || 'none' }}
           queries: security-extended
           config: |
             threat-models: local

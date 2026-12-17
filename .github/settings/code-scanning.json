@@ -5,7 +5,7 @@
   "bypass_actors": [],
   "conditions": {
     "ref_name": {
-      "include": ["refs/heads/main", "refs/heads/integration"],
+      "include": ["refs/heads/main"],
       "exclude": []
     }
   },
@@ -26,6 +26,8 @@
       "type": "required_status_checks",
       "parameters": {
         "required_status_checks": [
+          {"context": "CI / integration", "integration_id": 15368},
+          {"context": "CI", "integration_id": 15368},
           {"context": "CodeQL (actions)", "integration_id": 15368},
           {"context": "CodeQL (c-cpp)", "integration_id": 15368},
           {"context": "CodeQL (javascript-typescript)", "integration_id": 15368},

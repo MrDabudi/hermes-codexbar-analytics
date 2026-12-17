@@ -11,14 +11,39 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  verify:
+  route:
+    name: Проверить тег и версии
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
     permissions:
       contents: read
-    uses: ./.github/workflows/ci.yml
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Проверить политику выпуска
+        env:
+          PUSH_DELETED: ${{ toJSON(github.event.deleted) }}
+          TMPDIR: ${{ runner.temp }}
+        run: |
+          test "$GITHUB_REF_TYPE" = tag
+          python3 -IB .github/scripts/policy.py
+          bash .github/scripts/check-policy.sh
+
+  verify:
+    needs: route
+    permissions:
+      contents: read
+    uses: ./.github/workflows/build.yml
+    with:
+      stage: release
+      macos: true
 
   publish:
     name: Опубликовать проверенный комплект
     needs: verify
+    if: needs.verify.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:

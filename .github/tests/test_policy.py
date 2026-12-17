@@ -49,7 +49,7 @@ class EventInput(unittest.TestCase):
         self.assertNotIn(str(event), rejected.stderr)
 
     def test_push_requires_explicit_non_deletion(self):
-        env = {"GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/dev/topic"}
+        env = {"GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/integration"}
         allowed = run_policy(**env, PUSH_DELETED="false")
         self.assertEqual((allowed.returncode, allowed.stdout), (0, "CI policy: OK\n"))
         for flag in [None, "true", "null", "", "0", '"false"']:
