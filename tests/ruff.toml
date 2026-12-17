@@ -1,0 +1,6 @@
+# Только нативные тесты пакета, Python не нужен для работы приложения.
+line-length = 108
+target-version = "py311"
+
+[lint]
+extend-select = ["I", "PLW1510", "TRY004", "UP017"]

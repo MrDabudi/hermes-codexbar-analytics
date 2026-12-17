@@ -1,0 +1,270 @@
+// Реальный сервер и Chromium с временными БД. Отдельно — синтетическая матрица подписей JS.
+import { chromium } from "playwright-core";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { createInterface } from "node:readline";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
+import assert from "node:assert/strict";
+import vm from "node:vm";
+const dir = mkdtempSync("/tmp/ha-");
+const state = dir + "/state",
+  src = dir + "/synthetic";
+for (const p of [src, state]) mkdirSync(p, { mode: 0o700 });
+const db = new DatabaseSync(src + "/state.db");
+db.exec(`CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, started_at REAL, model TEXT, billing_provider TEXT, input_tokens INTEGER, output_tokens INTEGER,cache_read_tokens INTEGER,cache_write_tokens INTEGER,api_call_count INTEGER);
+INSERT INTO sessions VALUES('private-test','cli',unixepoch()-1,'future-xyz','vendor-test',1000000,400000,3000000,0,20);`);
+db.close();
+const cfg = {
+  timezone: "UTC",
+  interval: 45,
+  period: "7d",
+  language: "ru",
+  subscriptions: [],
+  catalog_days: 0,
+  roots: [],
+  projects: [],
+  prices: [
+    {
+      model: "future-xyz",
+      provider: "vendor-test",
+      start: "2026-01-01",
+      rates: ["2", "10", "0.1", null],
+    },
+  ],
+};
+writeFileSync(state + "/settings.json", JSON.stringify(cfg), { mode: 0o600 });
+let child, url;
+async function start() {
+  child = spawn(
+    "/target/debug/hermes-analytics",
+    [
+      "--state",
+      state,
+      "--root",
+      src,
+      "--feeds",
+      "/rules.json",
+      "--assets",
+      "/work/dist",
+      "--port",
+      url ? new URL(url).port : "0",
+    ],
+    { stdio: ["ignore", "pipe", "inherit"] },
+  );
+  const lines = createInterface({ input: child.stdout });
+  const res = await Promise.race([once(lines, "line"), once(child, "exit")]);
+  assert.equal(typeof res[0], "string", "No local service");
+  if (url) assert.equal(res[0], url);
+  url = res[0];
+  lines.close();
+}
+async function stop() {
+  if (child && child.exitCode == null && child.signalCode == null) {
+    const p = once(child, "exit");
+    child.kill("SIGTERM");
+    await p;
+  }
+}
+const errors = [],
+  external = [];
+const browser = await chromium.launch();
+try {
+  await start();
+  const page = await browser.newPage({
+    viewport: { width: 1280, height: 840 },
+  });
+  page.setDefaultTimeout(7500);
+  page.on("pageerror", (e) => errors.push(e.message));
+  page.on("request", (req) => {
+    if (!req.url().startsWith(url + "/") && !req.url().startsWith("blob:"))
+      external.push(new URL(req.url()).origin);
+  });
+  page.on("response", (res) => {
+    if (res.status() >= 400 && res.status() !== 403 && res.status() !== 401)
+      errors.push([new URL(res.url()).pathname, res.status()]);
+  });
+  const button = (name) =>
+    page.getByRole("button", { name, exact: true }).first();
+  await page.goto(url);
+  await button("Доверять этому браузеру").click();
+  // Linux без проверки владельца обязан отказать. Публичный ключ синтетического браузера — тестовая фикстура доверия.
+  await page.getByRole("alert").waitFor();
+  const pk = await page.evaluate(async () => {
+    const keys = await new Promise((ok, err) => {
+      const r = indexedDB.open("hermes-analytics", 1);
+      r.onerror = () => err(r.error);
+      r.onsuccess = () => {
+        const t = r.result.transaction("identity");
+        const g = t.objectStore("identity").get("browser");
+        t.oncomplete = () => {
+          ok(g.result);
+          r.result.close();
+        };
+      };
+    });
+    if (keys.privateKey.extractable) throw Error("private key is extractable");
+    return Array.from(
+      new Uint8Array(await crypto.subtle.exportKey("raw", keys.publicKey)),
+    );
+  });
+  const trust = new DatabaseSync(state + "/browser-trust.sqlite");
+  assert.equal(trust.prepare("SELECT count(*) AS n FROM trusted").get().n, 0);
+  trust
+    .prepare("INSERT INTO trusted VALUES(?,?,?,unixepoch(),unixepoch())")
+    .run("synthetic-device", url, Buffer.from(pk).toString("base64url"));
+  trust.close();
+  const summary = async (restarted = false) => {
+    const response = page.waitForResponse((r) =>
+      r.url().includes("/api/v1/overview?"),
+    );
+    await page.reload();
+    const v = await (await response).json();
+    assert.equal(v.summary.total, 4400000);
+    assert.equal(v.summary.api, "6.3");
+    if (restarted) {
+      await button("vendor-test").waitFor();
+      await page.getByRole("tab", { name: "Модели" }).click();
+    }
+    await page.getByText("future-xyz", { exact: true }).first().waitFor();
+    return v;
+  };
+  const stats = await summary();
+  console.log("real overview", stats.summary.total, stats.summary.api);
+  await page.screenshot({ path: "test-results/rust.png" });
+  await page.getByRole("tab", { name: "Провайдеры" }).click();
+  await button("vendor-test").waitFor();
+  await button("Потребление").click();
+  await button("Весь период").waitFor();
+  await button("Деньги").click();
+  await button("Отчёты").click();
+  await page.getByRole("table").waitFor();
+  for (const name of [
+    "Провайдеры",
+    "Сессии",
+    "Агенты",
+    "Проекты",
+    "Задачи",
+    "По дням",
+  ]) {
+    const response = page.waitForResponse(
+      (r) => r.url().includes("/api/v1/") && !r.url().includes("overview"),
+    );
+    await button(name).click();
+    const r = await response;
+    assert.equal(r.status(), 200);
+    await page.getByRole("table").waitFor();
+  }
+  await button("Настройки").click();
+  assert.equal(await page.locator("input:invalid").count(), 0);
+  await button("Сохранить").click();
+  await page.getByText("Настройки сохранены.", { exact: true }).waitFor();
+  assert.equal(
+    JSON.parse(readFileSync(state + "/settings.json", "utf8")).prices[0]
+      .rates[3],
+    null,
+  );
+  await stop();
+  await start();
+  await summary(true);
+  console.log("service restart ok, key retained");
+  await button("Настройки").click();
+  await button("EN").click();
+  await button("Revoke").click();
+  await button("Confirm revocation").click();
+  await button("Trust this browser").waitFor();
+  await page.reload();
+  await button("Trust this browser").waitFor();
+  assert.deepEqual(errors, []);
+  assert.deepEqual(external, []);
+  console.log(
+    "trusted login, reports, settings, revoke, no external traffic: OK",
+  );
+  let plugin;
+  vm.runInNewContext(readFileSync("codexbar/hermes-analytics.js", "utf8"), {
+    defineProvider: (p) => (plugin = p),
+  });
+  const token = readFileSync(state + "/card", "utf8").trim();
+  const ctx = {
+    settings: {
+      get: (k) => (k === "BASE_URL" ? url : k === "PERIOD" ? "7d" : null),
+    },
+    http: {
+      getJSON: async (u) => {
+        assert.equal(new URL(u).origin, url);
+        const r = await fetch(u, {
+          headers: { Authorization: "Bearer " + token },
+        });
+        assert.equal(r.status, 200);
+        const json = await r.json();
+        assert.deepEqual(
+          json.daily.map((x) => [x.total, x.api]),
+          stats.daily.map((x) => [x.total, x.api]),
+        );
+        return { json };
+      },
+    },
+    fail: {
+      providerUnavailable: () => new Error("offline"),
+      parseFailure: (m) => new Error(m),
+    },
+  };
+  for (const mode of ["brief", "money", "full"]) {
+    const result = await plugin.fetchUsage({
+      ...ctx,
+      settings: { get: (k) => (k === "VIEW" ? mode : ctx.settings.get(k)) },
+    });
+    assert.equal(result.costUsage, undefined);
+    assert(JSON.stringify(result).includes("vendor-test"));
+    assert(JSON.stringify(result).includes("6,30"));
+    if (mode === "full")
+      assert(
+        result.details.some((section) => section.chart?.points.length === 7),
+      );
+  }
+  // Отдельная синтетическая проверка представления неизвестной, бесплатной и частичной ставки.
+  const sample = (await ctx.http.getJSON(url + "/api/v1/codexbar?period=7d"))
+    .json;
+  Object.assign(sample.summary, {
+    api_uncached: "1",
+    priced_uncached: 100,
+    api_read: null,
+    priced_read: 0,
+    api_output: "0",
+    priced_output: sample.summary.output,
+  });
+  const writeCases = [
+    [0, null, 0, undefined],
+    [80, null, 0, "80 · —"],
+    [80, "0", 80, "80 · ≈ 0,00 $"],
+    [80, "0.25", 40, "80 · ≈ 0,25 $*"],
+    [80, "0.50", 80, "80 · ≈ 0,50 $"],
+  ];
+  for (const view of ["money", "full"]) {
+    for (const [write, api_write, priced_write, expected] of writeCases) {
+      const summary = { ...sample.summary, write, api_write, priced_write };
+      const response = await plugin.fetchUsage({
+        ...ctx,
+        settings: { get: (k) => (k === "VIEW" ? view : ctx.settings.get(k)) },
+        http: { getJSON: async () => ({ json: { ...sample, summary } }) },
+      });
+      const rows = response.details.flatMap((x) => x.rows);
+      const value = (label) => rows.find((r) => r.label === label)?.value;
+      assert.match(value("Без кеша") ?? "", /1,00 \$\*/);
+      assert.match(value("Чтение кеша") ?? "", /—/);
+      assert.match(value("Ответы") ?? "", /0,00 \$$/);
+      assert.equal(
+        value("Запись кеша"),
+        expected,
+        `${view}: cache write ${priced_write}/${write}`,
+      );
+    }
+    console.log(`${view}: ${writeCases.length} cache-write cases OK`);
+  }
+  await stop();
+  await assert.rejects(plugin.fetchUsage(ctx), /offline/);
+  console.log("card, totals, costs, series, offline: OK");
+} finally {
+  await stop();
+  await browser.close();
+}

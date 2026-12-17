@@ -1,0 +1,39 @@
+# Только сборка и синтетические проверки, без публикации портов и доступа к личному HOME.
+x-sandbox: &sandbox
+  working_dir: /work
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  init: true
+  pids_limit: 512
+  tmpfs:
+    - /tmp:mode=1777
+services:
+  rust:
+    <<: *sandbox
+    build:
+      context: ./build
+      target: rust
+    environment:
+      CARGO_HOME: /cache
+      CARGO_TARGET_DIR: /target
+      CARGO_BUILD_JOBS: '3'
+    volumes:
+      - ../backend:/work
+      - cargo:/cache
+      - target:/target
+  web:
+    <<: *sandbox
+    build:
+      context: ./build
+      target: web
+    volumes:
+      - ../frontend:/work
+      - modules:/work/node_modules
+      - pnpm:/pnpm
+    environment:
+      npm_config_store_dir: /pnpm
+volumes:
+  cargo:
+  target:
+  modules:
+  pnpm:

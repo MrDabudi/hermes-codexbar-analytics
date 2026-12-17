@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+*.sqlite*
+*.db*
+.env*
+.DS_Store
+.venv/
+.coverage
+.pytest_cache/
+*.zip
+.ruff_cache/
+/.worktrees/
+/backend/target/
+/backend/assets/
+/out/
+/TASKS.md

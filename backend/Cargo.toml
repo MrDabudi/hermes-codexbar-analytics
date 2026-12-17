@@ -1,0 +1,33 @@
+[package]
+name = "hermes-analytics"
+version = "2.0.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
+clap = { version = "4", features = ["derive"] }
+fs2 = "0.4"
+hex = "0.4"
+p256 = { version = "0.13", features = ["ecdsa"] }
+rand = "0.8"
+rusqlite = { version = "0.37", features = ["bundled", "backup"] }
+rustix = { version = "1", features = ["process", "fs"] }
+rust_decimal = { version = "1", features = ["serde-with-str"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["arbitrary_precision"] }
+sha2 = "0.10"
+subtle = "2.6"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time", "sync", "signal"] }
+tower-http = { version = "0.6", features = ["fs", "set-header"] }
+url = "2"
+ureq = { version = "3.1", default-features = false, features = ["rustls", "gzip"] }
+
+[dev-dependencies]
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }

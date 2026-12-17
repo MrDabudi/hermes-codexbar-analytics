@@ -1,0 +1,34 @@
+{
+  "feeds": [
+    {
+      "format": "provider-map",
+      "url": "https://prices.example.invalid/public.json",
+      "exclude": [
+        "market"
+      ]
+    },
+    {
+      "format": "model-list",
+      "url": "https://proxy.example.invalid/catalog",
+      "provider": "market"
+    }
+  ],
+  "providers": {
+    "vendor-a": [
+      "subscription-a"
+    ],
+    "vendor-b": [
+      "studio-b"
+    ]
+  },
+  "suffixes": {
+    "subscription-a": [
+      "-extended"
+    ]
+  },
+  "prefixes": {
+    "market": [
+      "market/"
+    ]
+  }
+}

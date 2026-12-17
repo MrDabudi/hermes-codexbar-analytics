@@ -1,0 +1,197 @@
+const base = "/api/v2/access/";
+const algorithm = { name: "ECDSA", namedCurve: "P-256" };
+const encode = (value: ArrayBuffer) =>
+  btoa(String.fromCharCode(...new Uint8Array(value)))
+    .replaceAll("+", "-")
+    .replaceAll("/", "_")
+    .replace(/=+$/, "");
+
+// Read and insert in one transaction so simultaneous tabs cannot replace the winning key.
+function stored(
+  candidate?: CryptoKeyPair | null,
+): Promise<CryptoKeyPair | undefined> {
+  return new Promise((resolve, reject) => {
+    const open = indexedDB.open("hermes-analytics", 1);
+    open.onupgradeneeded = () => open.result.createObjectStore("identity");
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const db = open.result,
+        tx = db.transaction("identity", "readwrite"),
+        store = tx.objectStore("identity");
+      db.close();
+      const get = store.get("browser");
+      get.onsuccess = () => {
+        if (candidate === null) store.delete("browser");
+        else if (candidate && !get.result) store.add(candidate, "browser");
+      };
+      tx.onabort = () => reject(tx.error);
+      tx.oncomplete = () => resolve(get.result ?? candidate ?? undefined);
+    };
+  });
+}
+export class HttpError extends Error {
+  constructor(public status: number) {
+    super(String(status));
+  }
+}
+async function request<T>(
+  path: string,
+  body?: object,
+  token?: string,
+): Promise<T> {
+  const response = await fetch(path, {
+    method: body ? "POST" : "GET",
+    cache: "no-store",
+    credentials: "omit",
+    mode: "same-origin",
+    redirect: "error",
+    referrerPolicy: "no-referrer",
+    signal: AbortSignal.timeout(path === base + "finish" ? 120000 : 30000),
+    headers: {
+      ...(body ? { "Content-Type": "application/json" } : {}),
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  if (!response.ok) throw new HttpError(response.status);
+  return response.json();
+}
+type Session = { deviceId: string; token: string; expiresIn: number };
+export class Access {
+  private session?: Session;
+  private deadline = 0;
+  private epoch = 0;
+  constructor(private lock: () => void) {}
+  get device() {
+    return this.session?.deviceId;
+  }
+  async login() {
+    return this.authenticate("login");
+  }
+  async enroll(show: (phrase: string) => void) {
+    return this.authenticate("enroll", show);
+  }
+  private async authenticate(
+    purpose: "login" | "enroll",
+    show?: (s: string) => void,
+  ) {
+    const start = this.epoch;
+    let keys = await stored();
+    if (!keys && purpose === "enroll")
+      keys = await stored(
+        await crypto.subtle.generateKey(algorithm, false, ["sign", "verify"]),
+      );
+    if (!keys) return false;
+    const publicKey = encode(
+      await crypto.subtle.exportKey("raw", keys.publicKey),
+    );
+    const { id, challenge, phrase } = await request<{
+      id: string;
+      challenge: string;
+      phrase: string;
+    }>(base + "challenge", { publicKey, purpose });
+    if (!id || !/^[-_a-zA-Z0-9]+$/.test(challenge) || (show && !phrase))
+      throw new Error("challenge");
+    show?.(phrase);
+    const bytes = Uint8Array.from(
+      atob(challenge.replaceAll("-", "+").replaceAll("_", "/")),
+      (c) => c.charCodeAt(0),
+    );
+    const signature = encode(
+      await crypto.subtle.sign(
+        { name: "ECDSA", hash: "SHA-256" },
+        keys.privateKey,
+        bytes,
+      ),
+    );
+    const session = await request<Session>(base + "finish", { id, signature });
+    if (
+      !session.token ||
+      !session.deviceId ||
+      !(session.expiresIn > 0) ||
+      start !== this.epoch
+    )
+      throw new Error("session");
+    this.session = session;
+    this.deadline = Date.now() + session.expiresIn * 1000;
+    return true;
+  }
+
+  private pending?: Promise<void>;
+  private renew() {
+    return (this.pending ??= this.login()
+      .then((ok) => {
+        if (!ok) throw new HttpError(401);
+      })
+      .finally(() => {
+        this.pending = undefined;
+      }));
+  }
+  clear() {
+    this.epoch++;
+    this.session = undefined;
+    this.lock();
+  }
+  private async protectedRequest<T>(path: string, body?: object): Promise<T> {
+    const epoch = this.epoch;
+    try {
+      if (!this.session) throw new HttpError(401);
+      if (Date.now() >= this.deadline) await this.renew();
+      const session = this.session;
+      if (!session || epoch !== this.epoch) throw new Error("locked");
+      let result: T;
+      try {
+        result = await request<T>(path, body, session.token);
+      } catch (error) {
+        // Only safe reads survive a service restart. A POST may already have taken effect.
+        if (
+          body ||
+          !(error instanceof HttpError) ||
+          error.status !== 401 ||
+          epoch !== this.epoch
+        )
+          throw error;
+        if (session === this.session) await this.renew();
+        if (epoch !== this.epoch || !this.session) throw new Error("locked");
+        result = await request<T>(path, undefined, this.session.token);
+      }
+      if (epoch !== this.epoch) throw new Error("locked");
+      return result;
+    } catch (error) {
+      if (
+        epoch === this.epoch &&
+        error instanceof HttpError &&
+        [401, 403].includes(error.status)
+      )
+        this.clear();
+      throw error;
+    }
+  }
+  read<T>(path: string) {
+    return this.protectedRequest<T>("/api/v1/" + path);
+  }
+  save(body: object) {
+    return this.protectedRequest<{ saved: boolean }>("/api/v1/settings", body);
+  }
+  devices() {
+    return this.protectedRequest<{
+      items: { id: string; created: number; last: number }[];
+    }>(base + "devices");
+  }
+  async revoke(id: string) {
+    const self = id === this.device;
+    try {
+      const result = await this.protectedRequest<{ revoked: boolean }>(
+        base + "revoke",
+        { id },
+      );
+      if (result.revoked !== true) throw new Error("revoke");
+    } finally {
+      // Ответ мог пропасть после записи: при самоотзыве локальный доступ закрывается в любом случае.
+      if (self) {
+        this.clear();
+        await stored(null);
+      }
+    }
+  }
+}

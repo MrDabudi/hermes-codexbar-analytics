@@ -1,0 +1,45 @@
+{
+  "feeds": [
+    {
+      "format": "provider-map",
+      "url": "https://models.dev/api.json",
+      "exclude": [
+        "openrouter"
+      ],
+      "priority": 10
+    },
+    {
+      "format": "model-list",
+      "url": "https://openrouter.ai/api/v1/models",
+      "provider": "openrouter",
+      "priority": 30
+    }
+  ],
+  "providers": {
+    "openai": [
+      "openai-codex"
+    ],
+    "google": [
+      "gemini"
+    ],
+    "xai": [
+      "x-ai"
+    ]
+  },
+  "prefixes": {
+    "gemini": [
+      "gemini/"
+    ],
+    "xai": [
+      "xai/"
+    ],
+    "openrouter": [
+      "openrouter/"
+    ]
+  },
+  "suffixes": {
+    "openai-codex": [
+      "-900k"
+    ]
+  }
+}

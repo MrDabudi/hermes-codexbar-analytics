@@ -1,0 +1,6 @@
+**
+!LICENSE
+!backend/Cargo.lock
+!backend/Cargo.toml
+!backend/src/*.rs
+!backend/pricing-routes.json

@@ -1,0 +1,15 @@
+import Foundation
+import LocalAuthentication
+
+// В командной строке только короткая публичная фраза сверки; ключ браузера и токены не передаются.
+guard CommandLine.arguments.count == 2,
+      CommandLine.arguments[1].range(of: "^[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}$", options: .regularExpression) != nil else { exit(2) }
+let context = LAContext()
+context.localizedCancelTitle = "Отменить"
+guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: nil) else { exit(3) }
+let reason = "Доверять этому браузеру в Hermes Analytics? Сверьте код на странице: \(CommandLine.arguments[1]). Если не запрашивали доступ, отмените."
+DispatchQueue.main.asyncAfter(deadline: .now() + 50) { context.invalidate(); exit(4) }
+context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { ok, _ in
+    exit(ok ? 0 : 1)
+}
+dispatchMain()
