@@ -7,21 +7,16 @@ import sys
 import tomllib
 
 
-def check_pull_request(event, repository):
-    try:
-        pr = event["pull_request"]
-        head, base = pr["head"], pr["base"]
-        same_repo = head["repo"]["full_name"] == base["repo"]["full_name"] == repository
-        source, target = head["ref"], base["ref"]
-        allowed = isinstance(source, str) and (
-            (target == "integration" and source.startswith("dev/") and len(source) > 4)
-            or (source == "integration" and target == "main")
-        )
-        if same_repo and allowed:
-            return
-    except (KeyError, TypeError):
-        pass
-    raise ValueError("PR_ROUTE: разрешены только dev/* → integration и integration → main из этого репозитория")
+def check_pull_request(env):
+    repository = env.get("GITHUB_REPOSITORY")
+    source, target = env.get("GITHUB_HEAD_REF"), env.get("GITHUB_BASE_REF")
+    same_repo = env.get("PR_HEAD_REPOSITORY") == env.get("PR_BASE_REPOSITORY") == repository
+    allowed = isinstance(source, str) and (
+        (target == "integration" and source.startswith("dev/") and len(source) > 4)
+        or (source == "integration" and target == "main")
+    )
+    if not (repository and same_repo and allowed):
+        raise ValueError("PR_ROUTE: разрешены только dev/* → integration и integration → main из этого репозитория")
 
 
 def check_release(tag, revision, backend_version, frontend_version, cwd, env=None):
@@ -44,12 +39,11 @@ def check_release(tag, revision, backend_version, frontend_version, cwd, env=Non
 
 
 def main():
-    event = json.loads(pathlib.Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
     name = os.environ["GITHUB_EVENT_NAME"]
-    ref = os.environ["GITHUB_REF"]
     if name == "pull_request":
-        check_pull_request(event, os.environ["GITHUB_REPOSITORY"])
-    elif name == "push" and not event.get("deleted", False):
+        check_pull_request(os.environ)
+    elif name == "push" and os.environ.get("PUSH_DELETED") == "false":
+        ref = os.environ["GITHUB_REF"]
         if ref.startswith("refs/tags/"):
             backend = tomllib.loads(pathlib.Path("backend/Cargo.toml").read_text())
             frontend = json.loads(pathlib.Path("frontend/package.json").read_text())

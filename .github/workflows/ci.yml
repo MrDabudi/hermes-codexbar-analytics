@@ -24,7 +24,13 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - run: python3 -IB .github/scripts/policy.py
+      - name: Проверить маршрут или тег
+        # Имена веток приходят в GITHUB_HEAD_REF/GITHUB_BASE_REF. Никаких данных события в shell-коде.
+        env:
+          PR_HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          PR_BASE_REPOSITORY: ${{ github.event.pull_request.base.repo.full_name }}
+          PUSH_DELETED: ${{ toJSON(github.event.deleted) }}
+        run: python3 -IB .github/scripts/policy.py
 
   linux:
     name: Rust и React
