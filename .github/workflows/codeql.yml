@@ -15,7 +15,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: codeql-${{ github.event.action == 'edited' && !github.event.changes.base && github.run_id || github.event.pull_request.number || github.ref }}
+  group: codeql-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -23,8 +23,7 @@ jobs:
     # Вызов из CI для изменений .github/ проверяет только Actions и Python.
     if: >-
       github.event_name != 'pull_request' ||
-      ((github.event.action != 'edited' || github.event.changes.base) &&
-       github.event.pull_request.head.repo.full_name == github.repository &&
+      (github.event.pull_request.head.repo.full_name == github.repository &&
        (github.base_ref == 'integration' || github.head_ref == 'integration'))
     name: CodeQL (${{ matrix.language }})
     runs-on: ${{ matrix.language == 'swift' && 'macos-26' || 'ubuntu-24.04' }}

@@ -9,16 +9,15 @@ on:
 permissions:
   contents: read
 
-# Новая версия отменяет только свой PR. В общей ветке заканчиваем текущую проверку,
-# оставляя один ожидающий запуск. Редактура описания не отменяет проверку кода.
+# Даже редактура текста создаёт новую группу проверок. Она должна выдать свой итог.
+# В общей ветке заканчиваем текущую проверку, оставляя один ожидающий запуск.
 concurrency:
-  group: ci-${{ github.event.action == 'edited' && !github.event.changes.base && github.run_id || github.event.pull_request.number || github.ref }}
+  group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   route:
     name: Маршрут и политика
-    if: github.event.action != 'edited' || github.event.changes.base
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 5
     permissions:
@@ -72,13 +71,11 @@ jobs:
     uses: ./.github/workflows/codeql.yml
 
   gate:
-    # Пропущенное задание может считаться успешным у GitHub. Для правки текста — другое имя.
     name: >-
-      ${{ github.event.action == 'edited' && !github.event.changes.base && 'Описание PR' ||
-      github.event_name == 'push' && github.ref_name == 'integration' && 'CI / integration' ||
+      ${{ github.event_name == 'push' && github.ref_name == 'integration' && 'CI / integration' ||
       github.event_name == 'push' && 'CI / main' ||
       github.base_ref == 'integration' && 'CI / fast' || 'CI' }}
-    if: always() && (github.event.action != 'edited' || github.event.changes.base)
+    if: always()
     needs: [route, build, scan]
     runs-on: ubuntu-24.04
     timeout-minutes: 3

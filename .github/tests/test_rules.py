@@ -38,6 +38,15 @@ class BranchRules(unittest.TestCase):
     def test_integration_accepts_fast_without_strict_or_scanning(self):
         self.assertEqual(self.checks("integration"), ["CI / fast"])
 
+    def test_edit_produces_the_same_required_jobs_as_synchronize(self):
+        # GitHub рассматривает последнюю группу проверок workflow на этой ревизии.
+        # Пропуск всего запуска после редактуры оставляет статус в ожидании.
+        for name in ("ci.yml", "codeql.yml"):
+            with self.subTest(workflow=name):
+                workflow = (SETTINGS.parent / "workflows" / name).read_text()
+                self.assertRegex(workflow, r"(?m)^\s+types:.*\bedited\b")
+                self.assertNotRegex(workflow, r"github\.event\.(?:action\b|changes\.base\b)")
+
     def test_main_requires_green_push_even_after_pr_was_green(self):
         languages = ("actions", "c-cpp", "javascript-typescript", "python", "rust", "swift")
         self.assertCountEqual(self.checks("main"), [
