@@ -1,0 +1,46 @@
+name: Выпуск по тегу
+
+on:
+  push:
+    tags: ['v*']
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    name: Опубликовать проверенный комплект
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      # В задании с правом записи нет checkout и исполнения исходников приложения.
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: macos-arm64-${{ github.sha }}
+          path: dist
+      - name: Проверить контрольные суммы и создать выпуск
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_HOST: github.com
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd dist
+          sha256sum --strict -c SHA256SUMS
+          shopt -s nullglob
+          archives=(hermes-analytics-v2-*-arm64.tar.gz)
+          test "${#archives[@]}" -eq 1
+          gh release create "$TAG" "${archives[0]}" SHA256SUMS --verify-tag --title "$TAG" --notes 'Комплект Mac с Apple Silicon. Локальная ad-hoc подпись; нотариализация Apple не выполнялась. Инструкция находится внутри архива.' --draft=false --prerelease=false --latest=true

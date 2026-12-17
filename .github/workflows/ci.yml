@@ -1,0 +1,115 @@
+name: Проверки и сборка
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited, ready_for_review]
+  push:
+    branches: [main, integration, 'dev/**']
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  route:
+    name: Маршрут
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: python3 -IB .github/scripts/policy.py
+
+  linux:
+    name: Rust и React
+    needs: route
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    env:
+      COMPOSE_PROJECT_NAME: ha-ci-${{ github.run_id }}-${{ github.run_attempt }}
+      HCA_IMAGE: hermes-analytics-ci:${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Политика и синтаксис workflows
+        shell: bash
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: |
+          python3 -IB -m unittest discover -s .github/tests -v
+          curl --fail --location --silent --show-error --retry 2 --connect-timeout 15 --max-time 120 https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_arm64.tar.gz -o "$RUNNER_TEMP/actionlint.tar.gz"
+          printf '%s  %s\n' 325e971b6ba9bfa504672e29be93c24981eeb1c07576d730e9f7c8805afff0c6 "$RUNNER_TEMP/actionlint.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint" -color
+      - name: Штатные проверки и браузер с Rust
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: bash scripts/check.sh
+      - name: Отчёт Docker на синтетической базе
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: |
+          docker build -f docker/Dockerfile -t "$HCA_IMAGE" .
+          python3 -IB tests/docker_report.py
+      - name: Удалить только ресурсы этого задания
+        if: always()
+        run: docker --context default compose -f docker/compose.yaml -p "$COMPOSE_PROJECT_NAME" down --volumes --remove-orphans
+
+  macos:
+    name: Комплект Mac arm64
+    needs: route
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '22.23.5'
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - name: Инструменты сборки
+        run: |
+          test "$(uname -sm)" = 'Darwin arm64'
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup default 1.100.1
+          npm install --global --ignore-scripts --no-audit --no-fund pnpm@10.28.2
+      - name: Сборка и синтетический жизненный цикл
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: |
+          bash scripts/build-macos.sh --native
+          python3 -IB tests/package.py "out/hermes-analytics-v2-$(git rev-parse --short=12 HEAD)-arm64.tar.gz"
+          git diff --exit-code
+          cd out
+          shasum -a 256 hermes-analytics-v2-*-arm64.tar.gz > SHA256SUMS
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: macos-arm64-${{ github.sha }}
+          path: |
+            out/hermes-analytics-v2-*-arm64.tar.gz
+            out/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7
+
+  gate:
+    name: CI
+    if: always()
+    needs: [route, linux, macos]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    env:
+      ROUTE: ${{ needs.route.result }}
+      LINUX: ${{ needs.linux.result }}
+      MACOS: ${{ needs.macos.result }}
+    steps:
+      - run: test "$ROUTE" = success && test "$LINUX" = success && test "$MACOS" = success
