@@ -5,10 +5,11 @@ umask 077
 cd "$(dirname "$0")/.."
 [[ $# -eq 0 && $(uname -sm) == 'Darwin arm64' ]] || { printf 'Нужен Mac с Apple Silicon.\n' >&2; exit 1; }
 python=${PYTHON:-python3}
+if [[ $python == */* && $python != /* ]]; then python="$PWD/$python"; fi
 rev=$(git rev-parse --short=12 HEAD)
 version=$("$python" -IB scripts/distribution.py version)
 archive="out/hermes-analytics-v2-$rev-arm64.tar.gz"
-disk="Hermes-Analytics-$version-macos-arm64.dmg"
+disk=distribution.dmg
 [[ ! -e out/desktop && ! -L out/desktop ]] || { printf 'Каталог out/desktop уже занят.\n' >&2; exit 1; }
 bash scripts/build-macos.sh --native
 "$python" -IB tests/package.py "$archive"
@@ -61,7 +62,9 @@ codesign --force --sign - "$app"
 chmod 644 "$contents/_CodeSignature/CodeResources"
 codesign --verify --deep --strict "$app"
 hdiutil create -quiet -format UDZO -fs HFS+ -noanyowners -volname 'Hermes Analytics' -srcfolder "$work/image" "$work/$disk"
-"$python" -IB tests/dmg.py "$work/$disk" "$version" "$rc"
+# Тест читает фиксированные имена в отдельном каталоге этой сборки, не аргументы с путями.
+check_dmg="$PWD/tests/dmg.py"
+(cd "$work" && "$python" -IB "$check_dmg")
 part=$("$python" -IB scripts/distribution.py package macos-arm64 "$rc/app/hermes-analytics" --dmg "$work/$disk")
 "$python" -IB tests/cli_archive.py "$part/Hermes-Analytics-$version-macos-arm64-cli.tar.gz" "$version"
 mkdir out/desktop

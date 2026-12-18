@@ -79,6 +79,20 @@ class Distributions(unittest.TestCase):
         self.assertEqual(result.returncode == 0, ok, result.stderr)
         return result.stdout.strip()
 
+    def test_unknown_platform_rejected_before_filesystem_operations(self):
+        parts = self.root / "parts"
+        with self.assertRaisesRegex(ValueError, "платформ"):
+            package.build_part(parts, "linux/other", self.binary)
+        self.assertFalse(parts.exists())
+
+    def test_dmg_check_never_accepts_paths_from_arguments(self):
+        result = subprocess.run(
+            [sys.executable, "-IB", ROOT / "tests/dmg.py", "other.dmg", "2.0.0", "other"],
+            cwd=self.root, capture_output=True, timeout=15, text=True, check=False,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("без аргументов", result.stderr)
+
     def test_artifacts_for_each_target_are_bound_to_this_checkout(self):
         self.command("package", "linux-amd64", self.binary)
         parts = self.root / "out/parts"

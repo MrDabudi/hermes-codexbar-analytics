@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
@@ -15,7 +16,12 @@ def run(*args, **kwargs):
     return subprocess.run(args, check=True, timeout=180, **kwargs)
 
 
-def verify(image, version, source):
+def verify():
+    work = pathlib.Path.cwd()
+    image, source = work / "distribution.dmg", work / "rc"
+    version = tomllib.loads((ROOT / "backend/Cargo.toml").read_text())["package"]["version"]
+    if source.is_symlink() or not source.is_dir() or (source / "app").is_symlink() or not (source / "app").is_dir():
+        raise SystemExit("Нет исходного комплекта Mac")
     if not image.is_file() or image.is_symlink():
         raise SystemExit("Нет образа текущего комплекта Mac")
     run("hdiutil", "verify", "-quiet", image)
@@ -45,12 +51,13 @@ def verify(image, version, source):
         assert info["LSMinimumSystemVersion"] == "14.0"
         assert info["LSFileQuarantineEnabled"] is True
         assert not info.get("NSAppTransportSecurity", {}).get("NSAllowsArbitraryLoads")
-        main = content / "MacOS" / info["CFBundleExecutable"]
+        assert info["CFBundleExecutable"] == "Hermes Analytics"
+        main = content / "MacOS/Hermes Analytics"
         helpers, resources = content / "Helpers", content / "Resources"
         run("codesign", "--verify", "--deep", "--strict", copy)
         for item in (main, helpers / "hermes-analytics", helpers / "confirm-owner"):
             assert os.access(item, os.X_OK)
-            run("lipo", "-verify_arch", "arm64", item)
+            run("lipo", item, "-verify_arch", "arm64")
             run("codesign", "--verify", "--strict", item)
         assert (resources / "AppIcon.icns").read_bytes().startswith(b"icns")
         for name in ("hermes-analytics", "confirm-owner"):
@@ -77,4 +84,6 @@ def verify(image, version, source):
 if __name__ == "__main__":
     if not __debug__:
         sys.exit("Запустите без -O")
-    verify(pathlib.Path(sys.argv[1]), sys.argv[2], pathlib.Path(sys.argv[3]))
+    if len(sys.argv) != 1:
+        sys.exit("Запускайте проверку без аргументов в рабочем каталоге сборки")
+    verify()

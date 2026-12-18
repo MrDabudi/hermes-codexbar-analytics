@@ -81,7 +81,11 @@ def revision():
     ).stdout.strip()
 
 
-def build_part(parts, platform, binary, disk=None):
+def build_part(parts, requested, binary, disk=None):
+    # В пути используем константу платформы, а не строку, переданную вызывающей стороной.
+    platform = next((name for name in PLATFORMS if name == requested), None)
+    if platform is None:
+        raise ValueError("Неизвестная платформа поставки")
     release, sha = version(), revision()
     files = names(platform, release)
     target = parts / f"delivery-{sha}-{platform}"
