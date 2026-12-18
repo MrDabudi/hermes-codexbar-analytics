@@ -26,6 +26,14 @@ class BranchRules(unittest.TestCase):
         self.assertEqual("code_scanning" in types, branch == "main")
         checks = []
         for rule in rules:
+            if rule["type"] == "pull_request":
+                params = rule["parameters"]
+                self.assertEqual(params["required_approving_review_count"], 1)
+                self.assertIs(params["require_code_owner_review"], True)
+                self.assertIs(params["dismiss_stale_reviews_on_push"], True)
+                self.assertIs(params["required_review_thread_resolution"], True)
+                # Владелец мог сам влить предыдущий PR в integration.
+                self.assertIs(params["require_last_push_approval"], False)
             if rule["type"] == "required_status_checks":
                 params = rule["parameters"]
                 self.assertIs(params["strict_required_status_checks_policy"], branch == "main")
