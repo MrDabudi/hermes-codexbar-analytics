@@ -1,0 +1,183 @@
+name: Выпустить версию
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Версия из main без v (например, 2.0.1)
+        type: string
+        required: true
+      publish:
+        description: Создать защищённый тег и запустить публикацию. Без галочки — только проверка
+        type: boolean
+        default: false
+
+permissions: {}
+concurrency:
+  group: start-release
+  cancel-in-progress: false
+
+env:
+  # Ввод — только данные окружения, не фрагмент команды или имя ветки.
+  VERSION: ${{ inputs.version }}
+
+jobs:
+  check:
+    name: Проверить версию и готовность main
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: &read
+      contents: read
+      actions: read
+    steps:
+      # Никакого checkout, исполнения кода приложения или доступа к ключу владельца.
+      - &verify
+        name: Проверить инициатора, коммит, версии и результаты CI
+        shell: python3 -IB {0}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import base64, json, os, re, subprocess, sys, tomllib
+
+          env = os.environ
+          repo = 'MrDabudi/hermes-codexbar-analytics'
+          sha, version = env['GITHUB_SHA'], env['VERSION']
+          tag = 'v' + version
+
+          def require(ok, message):
+              if not ok:
+                  sys.exit(message)
+
+          require(env['GITHUB_EVENT_NAME'] == 'workflow_dispatch' and env['GITHUB_RUN_ATTEMPT'] == '1'
+                  and env['GITHUB_REPOSITORY'] == repo and env['GITHUB_REF'] == 'refs/heads/main'
+                  and env['GITHUB_REF_PROTECTED'] == 'true'
+                  and env['GITHUB_ACTOR'] == env['GITHUB_TRIGGERING_ACTOR'] == env['GITHUB_REPOSITORY_OWNER'] == 'MrDabudi',
+                  'Запуск доступен владельцу только через Run workflow на защищённой main, не через Re-run.')
+          require(re.fullmatch(r'[a-f0-9]{40}(?:[a-f0-9]{24})?', sha), 'Неожиданная ревизия.')
+          require(re.fullmatch(r'(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)', version),
+                  'Укажите стабильную версию без v, например 2.0.1.')
+
+          def get(path):
+              result = subprocess.run(['gh', 'api', '--hostname', 'github.com', '--method', 'GET',
+                                       f'repos/{repo}/{path}'], capture_output=True, timeout=30)
+              require(result.returncode == 0, 'Не удалось прочитать GitHub API: ' + path.split('?')[0])
+              return json.loads(result.stdout)
+
+          def source(path):
+              obj = get(f'contents/{path}?ref={sha}')
+              require(obj['type'] == 'file' and obj['encoding'] == 'base64', 'Нет манифеста ' + path)
+              return base64.b64decode(obj['content']).decode()
+
+          require(get('git/ref/heads/main')['object']['sha'] == sha, 'main изменилась. Запустите проверку заново.')
+          require(version == tomllib.loads(source('backend/Cargo.toml'))['package']['version']
+                  == json.loads(source('frontend/package.json'))['version'], 'Версия не совпадает с Rust и React в main.')
+          release = get('actions/workflows/release.yml')
+          require(release['state'] == 'active' and release['path'] == '.github/workflows/release.yml',
+                  'Workflow «Выпуск по тегу» недоступен.')
+          require(get('git/matching-refs/tags/' + tag) == [], 'Тег уже есть. Проверьте прежний запуск, не перемещайте тег.')
+
+          rulesets = get('rulesets?per_page=100')
+          for name, required in [('release-tags-owner-only', {'creation'}),
+                                 ('release-tags-immutable', {'update', 'deletion'})]:
+              ids = [r['id'] for r in rulesets if r['name'] == name and r['source'] == repo]
+              require(len(ids) == 1 and type(ids[0]) is int, 'Проверьте правила: ' + name)
+              spec = get(f'rulesets/{ids[0]}')
+              require(spec['target'] == 'tag' and spec['enforcement'] == 'active'
+                      and spec['conditions']['ref_name'] == {'include': ['refs/tags/v*'], 'exclude': []}
+                      and required <= {r['type'] for r in spec['rules']}, 'Нет защиты тега: ' + name)
+
+          runs = get(f'actions/runs?branch=main&event=push&head_sha={sha}&per_page=100')
+          require(len(runs['workflow_runs']) == runs['total_count'], 'Неполный список запусков.')
+          languages = ('actions', 'c-cpp', 'javascript-typescript', 'python', 'rust', 'swift')
+          for workflow, names in [('ci', ['CI / main']), ('codeql', [f'CodeQL ({x})' for x in languages])]:
+              matches = [r for r in runs['workflow_runs'] if r['path'] == f'.github/workflows/{workflow}.yml']
+              require(len(matches) == 1, 'Нужен один запуск ' + workflow + ' для текущего push main.')
+              run = matches[0]
+              require(run['event'] == 'push' and run['repository']['full_name'] == run['head_repository']['full_name'] == repo
+                      and type(run['id']) is int, 'Не совпадает источник запуска.')
+              jobs = get(f"actions/runs/{run['id']}/jobs?per_page=100")
+              require(len(jobs['jobs']) == jobs['total_count'], 'Неполный список заданий.')
+              for name in names:
+                  found = [j for j in jobs['jobs'] if j['name'] == name]
+                  require(len(found) == 1 and found[0]['run_id'] == run['id']
+                          and found[0]['run_attempt'] == run['run_attempt'], 'Нет подтверждения: ' + name)
+                  for item in (run, found[0]):
+                      require(item['status'] == 'completed' and item['conclusion'] == 'success'
+                              and item['head_branch'] == 'main' and item['head_sha'] == sha,
+                              'Дождитесь успешной проверки: ' + name)
+          with open(env['GITHUB_STEP_SUMMARY'], 'a') as summary:
+              print(f'Проверено: **{tag}**, `main` → `{sha}`. Этот шаг ничего не публикует.', file=summary)
+
+  tag:
+    name: Создать тег и передать выпуск сборщику
+    needs: check
+    if: >-
+      inputs.publish && github.ref == 'refs/heads/main' && github.ref_protected &&
+      github.actor == github.repository_owner && github.triggering_actor == github.repository_owner &&
+      github.repository == 'MrDabudi/hermes-codexbar-analytics' && github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: release-tag
+    permissions: *read
+    steps:
+      # Пока владелец подтверждал окружение, main или результаты могли измениться.
+      - *verify
+      - name: Создать один тег без перезаписи и подтвердить результат
+        shell: python3 -IB {0}
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TAG_TOKEN }}
+        run: |
+          import json, os, re, subprocess, sys
+
+          env = os.environ
+          repo = 'MrDabudi/hermes-codexbar-analytics'
+          sha, tag = env['GITHUB_SHA'], 'v' + env['VERSION']
+          root, ref = f'repos/{repo}', 'refs/tags/' + tag
+          if not env.get('GH_TOKEN'):
+              sys.exit('Задайте секрет RELEASE_TAG_TOKEN в окружении release-tag.')
+
+          def api(path, *args, method='GET'):
+              result = subprocess.run(['gh', 'api', '--hostname', 'github.com', '--method', method, path, *args],
+                                      capture_output=True, timeout=30, check=True)
+              return json.loads(result.stdout)
+
+          def number(value):
+              if not re.fullmatch(r'v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)', value):
+                  sys.exit('Нестандартный номер версии. Проверьте список выпусков.')
+              return tuple(map(int, value[1:].split('.')))
+
+          wanted = number(tag)
+          if api('user')['login'] != env['GITHUB_ACTOR'] or env['GITHUB_ACTOR'] != 'MrDabudi':
+              sys.exit('Ключ выпуска должен принадлежать владельцу репозитория.')
+          pages = api(root + '/releases?per_page=100', '--paginate', '--slurp')
+          if not isinstance(pages, list) or not pages or not all(isinstance(p, list) for p in pages):
+              sys.exit('Не удалось проверить выпуски и черновики.')
+          for page in pages:
+              for release in page:
+                  if release['tag_name'] == tag or (not release['draft'] and not release['prerelease']
+                                                   and number(release['tag_name']) >= wanted):
+                      sys.exit('Проверьте Releases: совпал тег черновика или выпуска либо есть более новая версия.')
+          if api(root + '/git/matching-refs/tags/' + tag) != []:
+              sys.exit('Тег уже существует. Проверьте «Выпуск по тегу».')
+          if api(root + '/git/ref/heads/main')['object']['sha'] != sha:
+              sys.exit('main изменилась. Начните новый запуск.')
+
+          # POST создаёт ссылку, но никогда не меняет существующую. Не повторять при потере ответа.
+          acknowledged = False
+          try:
+              created = api(root + '/git/refs', '-f', 'ref=' + ref, '-f', 'sha=' + sha, method='POST')
+              acknowledged = created['ref'] == ref and created['object']['sha'] == sha
+          except (subprocess.SubprocessError, ValueError, KeyError, TypeError):
+              print('Ответ на создание тега не подтверждён. Проверяем ссылку без повторной записи.')
+          try:
+              result = api(root + '/git/ref/tags/' + tag)
+          except (subprocess.SubprocessError, ValueError):
+              sys.exit('Не удалось подтвердить тег. Проверьте Tags, права ключа и Actions до любых повторов.')
+          if result['ref'] != ref or result['object']['type'] != 'commit' or result['object']['sha'] != sha:
+              sys.exit('Тег не соответствует проверенному коммиту. Не повторяйте выпуск.')
+          if not acknowledged:
+              sys.exit('Тег уже указывает на нужный коммит. Не повторяйте запуск. Проверьте «Выпуск по тегу».')
+          with open(env['GITHUB_STEP_SUMMARY'], 'a') as summary:
+              print(f'Создан **{tag}** на `{sha}`. Загрузка файлов ещё не завершена.', file=summary)
+              print(f'[Следить за сборкой](https://github.com/{repo}/actions/workflows/release.yml) · '
+                    f'[Готовые файлы после публикации](https://github.com/{repo}/releases/tag/{tag})', file=summary)
