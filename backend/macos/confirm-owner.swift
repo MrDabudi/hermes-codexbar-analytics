@@ -7,7 +7,7 @@ guard CommandLine.arguments.count == 2,
 let context = LAContext()
 context.localizedCancelTitle = "Отменить"
 guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: nil) else { exit(3) }
-let reason = "Доверять этому браузеру в Hermes Analytics? Сверьте код на странице: \(CommandLine.arguments[1]). Если не запрашивали доступ, отмените."
+let reason = "Разрешить доступ к Hermes Analytics? Сверьте код в приложении или браузере: \(CommandLine.arguments[1]). Если не запрашивали доступ, отмените."
 DispatchQueue.main.asyncAfter(deadline: .now() + 50) { context.invalidate(); exit(4) }
 context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { ok, _ in
     exit(ok ? 0 : 1)

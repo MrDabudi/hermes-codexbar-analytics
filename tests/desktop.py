@@ -1,0 +1,69 @@
+"""Проверки macOS на собственном источнике и только с отдельной папкой состояния."""
+
+import argparse
+import pathlib
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
+from contextlib import closing
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+
+
+def seed(home):
+    profile = home / ".hermes"
+    profile.mkdir(mode=0o700)
+    with closing(sqlite3.connect(profile / "state.db")) as db:
+        db.executescript("""
+        CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, started_at REAL, model TEXT,
+          billing_provider TEXT, input_tokens INTEGER, output_tokens INTEGER);
+        INSERT INTO sessions VALUES('x','cli',unixepoch()-1,'test','test',120,5);
+        """)
+    return profile / "state.db"
+
+
+def service_checks(helpers, resources, *, window=False, snapshot=None):
+    with tempfile.TemporaryDirectory() as tmp, socket.socket() as occupied:
+        home = pathlib.Path(tmp)
+        env = {"HOME": tmp, "CFFIXED_USER_HOME": tmp, "TMPDIR": tmp, "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}
+        source = seed(home)
+        before = source.read_bytes()
+        occupied.bind(("127.0.0.1", 0))
+        occupied.listen()
+        with socket.socket() as free:
+            free.bind(("127.0.0.1", 0))
+            port = free.getsockname()[1]
+        test = home / "desktop-checks"
+        checks = ["desktop/Window.swift", "tests/WindowChecks.swift"] if window else ["tests/ServiceChecks.swift"]
+        subprocess.run([
+            "xcrun", "swiftc", "-warnings-as-errors", "-target", "arm64-apple-macosx14.0",
+            "-module-cache-path", str(home / "swift"), "desktop/Policy.swift", "desktop/Service.swift",
+            *checks, "-o", test,
+        ], cwd=ROOT, env=env, timeout=150, check=True)
+        extra = [snapshot.resolve()] if snapshot and window else []
+        subprocess.run([test, home, helpers, resources, str(port), str(occupied.getsockname()[1]), *extra],
+                       cwd=home, env=env, timeout=60, check=True)
+        assert source.read_bytes() == before
+        assert not (home / "Library/LaunchAgents").exists()
+        occupied.setblocking(False)
+        try:
+            occupied.accept()
+        except BlockingIOError:
+            pass
+        else:
+            raise AssertionError("Клиент обратился к постороннему слушателю")
+
+
+if __name__ == "__main__":
+    if not __debug__:
+        sys.exit("Запустите без -O")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("helpers", type=pathlib.Path)
+    parser.add_argument("resources", type=pathlib.Path)
+    parser.add_argument("--window", action="store_true")
+    parser.add_argument("--snapshot", type=pathlib.Path)
+    args = parser.parse_args()
+    service_checks(args.helpers.resolve(strict=True), args.resources.resolve(strict=True),
+                   window=args.window, snapshot=args.snapshot)

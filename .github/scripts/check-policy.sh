@@ -2,6 +2,7 @@
 # Оба вызывающих задания — Linux arm64, включая проверку перед выпуском.
 set -euo pipefail
 python3 -IB -m unittest discover -s .github/tests -v
+python3 -IB -m unittest discover -s tests -p test_distribution.py -v
 # Повторяем только идемпотентную загрузку (включая разрыв TLS), не тесты и не ошибку SHA.
 curl --fail --location --silent --show-error --proto '=https' --proto-redir '=https' \
   --retry 2 --retry-all-errors --retry-max-time 90 --connect-timeout 15 --max-time 45 \

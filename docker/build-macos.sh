@@ -20,8 +20,10 @@ compile(){
     -e CARGO_TARGET_DIR=/target/native26 -e CARGO_BUILD_JOBS=3)
   # Загружаем также зависимости инструментов Linux. На чистом кеше сборка macOS не должна зависеть от запуска тестов.
   "${compose[@]}" run --rm --no-deps -v "$PWD/backend:/work:ro" rust cargo fetch --locked --target aarch64-apple-darwin --target host-tuple
-  docker --context "$context" run "${flags[@]}" --network none -v "$work/sdk:/sdk:ro" -v "$work/link:/out" "$project-darwin:local" sh -ec '
+  docker --context "$context" run "${flags[@]}" --network none -v "$work/sdk:/sdk:ro" -v "$work/link:/out" \
+    -v "$PWD/scripts/rust-notices.sh:/notices.sh:ro" "$project-darwin:local" sh -ec '
     cargo rustc --quiet --offline --locked --target aarch64-apple-darwin --lib --crate-type staticlib --release -- --print=native-static-libs
-    cp "$CARGO_TARGET_DIR/aarch64-apple-darwin/release/libhermes_analytics.a" /out/libha.a'
+    cp "$CARGO_TARGET_DIR/aarch64-apple-darwin/release/libhermes_analytics.a" /out/libha.a
+    bash /notices.sh Cargo.toml aarch64-apple-darwin > /out/RUST-NOTICES.txt'
 }
 source scripts/package-macos.sh
