@@ -49,16 +49,26 @@ jobs:
             threat-models: local
       - name: Проверить Swift приложения, генератора значка и подтверждения без запуска
         if: matrix.language == 'swift'
+        shell: bash
         run: |
-          xcrun swiftc -target arm64-apple-macosx14.0 -Onone \
+          # Три независимые точки входа. Ограничиваем каждый драйвер одним заданием.
+          xcrun swiftc -j 1 -target arm64-apple-macosx14.0 -Onone \
             -module-cache-path "$RUNNER_TEMP/codeql-swift-module-cache" \
-            backend/macos/confirm-owner.swift -o "$RUNNER_TEMP/confirm-owner-codeql"
-          xcrun swiftc -target arm64-apple-macosx14.0 -Onone -whole-module-optimization -parse-as-library \
+            backend/macos/confirm-owner.swift -o "$RUNNER_TEMP/confirm-owner-codeql" &
+          owner=$!
+          xcrun swiftc -j 1 -target arm64-apple-macosx14.0 -Onone -whole-module-optimization -parse-as-library \
             -module-cache-path "$RUNNER_TEMP/codeql-swift-module-cache" \
-            desktop/*.swift -o "$RUNNER_TEMP/hermes-desktop-codeql"
-          xcrun swiftc -target arm64-apple-macosx14.0 -Onone \
+            desktop/*.swift -o "$RUNNER_TEMP/hermes-desktop-codeql" &
+          desktop=$!
+          xcrun swiftc -j 1 -target arm64-apple-macosx14.0 -Onone \
             -module-cache-path "$RUNNER_TEMP/codeql-swift-module-cache" \
-            scripts/icon.swift -o "$RUNNER_TEMP/icon-codeql"
+            scripts/icon.swift -o "$RUNNER_TEMP/icon-codeql" &
+          icon=$!
+          status=0
+          for pid in "$owner" "$desktop" "$icon"; do
+            wait "$pid" || status=1
+          done
+          exit "$status"
       - name: Проанализировать и загрузить результаты
         uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
