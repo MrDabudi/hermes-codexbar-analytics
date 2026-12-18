@@ -50,13 +50,13 @@ jobs:
       - name: Проверить Swift приложения, генератора значка и подтверждения без запуска
         if: matrix.language == 'swift'
         run: |
-          xcrun swiftc -disallow-use-new-driver -target arm64-apple-macosx14.0 -O \
+          xcrun swiftc -target arm64-apple-macosx14.0 -Onone \
             -module-cache-path "$RUNNER_TEMP/codeql-swift-module-cache" \
             backend/macos/confirm-owner.swift -o "$RUNNER_TEMP/confirm-owner-codeql"
-          xcrun swiftc -disallow-use-new-driver -target arm64-apple-macosx14.0 -O -parse-as-library \
+          xcrun swiftc -target arm64-apple-macosx14.0 -Onone -whole-module-optimization -parse-as-library \
             -module-cache-path "$RUNNER_TEMP/codeql-swift-module-cache" \
             desktop/*.swift -o "$RUNNER_TEMP/hermes-desktop-codeql"
-          xcrun swiftc -disallow-use-new-driver -target arm64-apple-macosx14.0 -O \
+          xcrun swiftc -target arm64-apple-macosx14.0 -Onone \
             -module-cache-path "$RUNNER_TEMP/codeql-swift-module-cache" \
             scripts/icon.swift -o "$RUNNER_TEMP/icon-codeql"
       - name: Проанализировать и загрузить результаты
