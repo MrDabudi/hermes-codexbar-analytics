@@ -8,7 +8,7 @@ import AppKit
         let service = Service(home: FileManager.default.homeDirectoryForCurrentUser,
                               helpers: content.appendingPathComponent("Helpers", isDirectory: true),
                               resources: content.appendingPathComponent("Resources", isDirectory: true))
-        let desktop = Desktop(service: service, persistent: true)
+        let desktop = Desktop(service: service, configuration: .init())
         application.delegate = desktop
         application.setActivationPolicy(.regular)
         withExtendedLifetime(desktop) { application.run() }
