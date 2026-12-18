@@ -129,6 +129,27 @@ class Stages(unittest.TestCase):
         self.change("docs/installation.md")
         self.plan(self.merge(), "fast", macos=True)
 
+    def test_license_collection_checks_every_binary(self):
+        self.change("scripts/rust-notices.sh")
+        self.plan(self.merge(), "delivery", macos=True)
+
+    def test_desktop_window_runs_native_checks(self):
+        self.change("desktop/Window.swift")
+        self.plan(self.merge(), "fast", macos=True)
+
+    def test_cli_docs_are_a_shipped_input(self):
+        self.change("docs/cli.md")
+        self.plan(self.merge(), "delivery", macos=True)
+
+    def test_release_workflow_checks_every_platform_and_scans(self):
+        self.change(".github/workflows/release.yml")
+        self.plan(self.merge(), "delivery", macos=True, scan=True)
+
+    def test_release_tools_keep_browser_checks_on_mixed_change(self):
+        self.change("scripts/distribution.py")
+        self.change("backend/src/access.rs")
+        self.plan(self.merge(), "delivery", macos=True)
+
     def test_ci_auth_and_migration_changes_combine(self):
         self.change(".github/workflows/check.yml")
         self.change("backend/src/access.rs")

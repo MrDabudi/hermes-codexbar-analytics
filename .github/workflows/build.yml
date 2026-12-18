@@ -9,6 +9,10 @@ on:
       macos:
         type: boolean
         required: true
+    outputs:
+      manifest:
+        description: SHA-256 общего файла контрольных сумм
+        value: ${{ jobs.assemble.outputs.manifest }}
 
 permissions:
   contents: read
@@ -20,7 +24,6 @@ jobs:
     timeout-minutes: 30
     env:
       COMPOSE_PROJECT_NAME: ha-ci-${{ github.run_id }}-${{ github.run_attempt }}
-      HCA_IMAGE: hermes-analytics-ci:${{ github.run_id }}-${{ github.run_attempt }}
       STAGE: ${{ inputs.stage }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -44,16 +47,9 @@ jobs:
           sudo install -d -o 0 -g 0 -m 0755 frontend/dist frontend/test-results
           case "$STAGE" in
             fast) bash scripts/check.sh --fast ;;
-            browser|integration|candidate|release) bash scripts/check.sh ;;
+            browser|integration|delivery|candidate|release) bash scripts/check.sh ;;
             *) exit 1 ;;
           esac
-      - name: Отчёт Docker на синтетической базе
-        if: inputs.stage == 'candidate' || inputs.stage == 'release'
-        env:
-          TMPDIR: ${{ runner.temp }}
-        run: |
-          docker build -f docker/Dockerfile -t "$HCA_IMAGE" .
-          python3 -IB tests/docker_report.py
       - name: Проверить опубликованные справочники тарифов
         if: inputs.stage == 'candidate'
         shell: bash
@@ -90,29 +86,107 @@ jobs:
           rustup toolchain install 1.100.1 --profile minimal
           rustup default 1.100.1
           npm install --global --ignore-scripts --no-audit --no-fund pnpm@10.28.2
-      - name: Сборка и синтетический жизненный цикл
+      - name: Проверить установку, приложение из DMG, WebKit и CLI
         env:
           TMPDIR: ${{ runner.temp }}
         run: |
-          bash scripts/build-macos.sh --native
-          python3 -IB tests/package.py "out/hermes-analytics-v2-$(git rev-parse --short=12 HEAD)-arm64.tar.gz"
+          bash scripts/build-desktop.sh
           git diff --exit-code
-          cd out
-          shasum -a 256 hermes-analytics-v2-*-arm64.tar.gz > SHA256SUMS
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         if: inputs.stage == 'candidate' || inputs.stage == 'release'
         with:
-          name: macos-arm64-${{ env.EXPECTED }}
-          path: |
-            out/hermes-analytics-v2-*-arm64.tar.gz
-            out/SHA256SUMS
+          name: delivery-${{ env.EXPECTED }}-macos-arm64
+          path: out/parts/delivery-${{ env.EXPECTED }}-macos-arm64
+          if-no-files-found: error
+          retention-days: 7
+
+  packages:
+    name: CLI и образ Linux ${{ matrix.arch }}
+    if: inputs.stage == 'delivery' || inputs.stage == 'candidate' || inputs.stage == 'release'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env:
+      EXPECTED: ${{ inputs.stage == 'candidate' && github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ inputs.stage == 'candidate' && github.event.pull_request.head.sha || '' }}
+          persist-credentials: false
+      - name: Проверить образ, его экспорт и распакованный CLI
+        env:
+          TMPDIR: ${{ runner.temp }}
+          ARCH: ${{ matrix.arch }}
+          HCA_IMAGE: hermes-analytics-ci:${{ env.EXPECTED }}-${{ matrix.arch }}
+          HCA_EXPORT_IMAGE: '1'
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED"
+          bash scripts/build-linux.sh "$ARCH"
+          git diff --exit-code
+          cd out/images
+          sha256sum --strict -c "$ARCH.sha256"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: inputs.stage == 'candidate' || inputs.stage == 'release'
+        with:
+          name: delivery-${{ env.EXPECTED }}-linux-${{ matrix.arch }}
+          path: out/parts/delivery-${{ env.EXPECTED }}-linux-${{ matrix.arch }}
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: inputs.stage == 'release'
+        with:
+          name: container-${{ env.EXPECTED }}-${{ matrix.arch }}
+          path: out/images
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 2
+
+  assemble:
+    name: Сверить и собрать файлы одной ревизии
+    needs: [linux, macos, packages]
+    if: inputs.stage == 'candidate' || inputs.stage == 'release'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      EXPECTED: ${{ inputs.stage == 'candidate' && github.event.pull_request.head.sha || github.sha }}
+    outputs:
+      manifest: ${{ steps.bundle.outputs.manifest }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ inputs.stage == 'candidate' && github.event.pull_request.head.sha || '' }}
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: delivery-${{ env.EXPECTED }}-*
+          path: out/parts
+          merge-multiple: false
+      - id: bundle
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED"
+          python3 -IB scripts/distribution.py collect
+          cd out/release
+          sha256sum --strict -c SHA256SUMS
+          sha256sum SHA256SUMS | awk '{print "manifest=" $1}' >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: release-${{ env.EXPECTED }}
+          path: out/release
           if-no-files-found: error
           retention-days: 7
 
   gate:
     name: Состав проверок
     if: always()
-    needs: [linux, macos]
+    needs: [linux, macos, packages, assemble]
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     env:
@@ -120,13 +194,17 @@ jobs:
       REQUIRE_MAC: ${{ toJSON(inputs.macos) }}
       LINUX: ${{ needs.linux.result }}
       MACOS: ${{ needs.macos.result }}
+      PACKAGES: ${{ needs.packages.result }}
+      ASSEMBLE: ${{ needs.assemble.result }}
     steps:
       - shell: bash
         run: |
           test "$LINUX" = success
-          case "$STAGE:$REQUIRE_MAC:$MACOS" in
-            fast:false:skipped|browser:false:skipped|integration:false:skipped) ;;
-            fast:true:success|browser:true:success|candidate:true:success|release:true:success) ;;
+          case "$STAGE:$REQUIRE_MAC:$MACOS:$PACKAGES:$ASSEMBLE" in
+            fast:false:skipped:skipped:skipped|browser:false:skipped:skipped:skipped|integration:false:skipped:skipped:skipped) ;;
+            fast:true:success:skipped:skipped|browser:true:success:skipped:skipped) ;;
+            delivery:true:success:success:skipped) ;;
+            candidate:true:success:success:success|release:true:success:success:success) ;;
             *) exit 1 ;;
           esac
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then test "$STAGE" = release; fi

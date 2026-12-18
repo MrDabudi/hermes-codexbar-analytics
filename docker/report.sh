@@ -8,8 +8,8 @@ db="${HERMES_HOME:-$HOME/.hermes}/state.db"
 [[ $(id -u) != 0 ]] || fail 'Запускайте от обычного пользователя без sudo.'
 source "$(dirname "$0")/local.sh"
 image=${HCA_IMAGE:-hermes-analytics:local}
-[[ $image =~ ^[a-z0-9][a-z0-9._:/-]*$ ]] || fail 'Проверьте имя локального образа.'
-image_id=$(docker --context "$context" image inspect --format '{{.Id}}' "$image") || fail 'Сначала соберите образ по инструкции docker/README.md.'
+[[ $image =~ ^[a-z0-9][a-z0-9._:/-]*(@sha256:[0-9a-f]{64})?$ ]] || fail 'Проверьте имя или SHA-256 локального образа.'
+image_id=$(docker --context "$context" image inspect --format '{{.Id}}' "$image") || fail 'Сначала скачайте или соберите образ по инструкции docker/README.md.'
 [[ $image_id =~ ^sha256:[0-9a-f]{64}$ ]] || fail 'Не удалось определить собранный образ.'
 [[ $db != *,* && $db != *'"'* && $db != *$'\n'* ]] || fail 'Путь содержит недопустимый для Docker разделитель.'
 # У одной SQLite-базы бывает несколько файлов. Не открываем образу весь профиль

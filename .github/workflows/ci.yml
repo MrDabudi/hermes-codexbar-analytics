@@ -95,8 +95,8 @@ jobs:
           test "$ROUTE" = success
           case "$STAGE:$BUILD:$SCAN:$SECURITY" in
             docs:skipped:false:skipped|main:skipped:false:skipped) ;;
-            fast:success:false:skipped|browser:success:false:skipped) ;;
-            fast:success:true:success|browser:success:true:success) ;;
+            fast:success:false:skipped|browser:success:false:skipped|delivery:success:false:skipped) ;;
+            fast:success:true:success|browser:success:true:success|delivery:success:true:success) ;;
             integration:success:false:skipped|candidate:success:false:skipped) ;;
             *) exit 1 ;;
           esac

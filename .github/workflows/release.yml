@@ -7,7 +7,8 @@ on:
 permissions: {}
 
 concurrency:
-  group: release-${{ github.ref }}
+  # Один владелец, по одному тегу за раз: две версии не выбирают Latest одновременно.
+  group: release
   cancel-in-progress: false
 
 jobs:
@@ -28,6 +29,8 @@ jobs:
           TMPDIR: ${{ runner.temp }}
         run: |
           test "$GITHUB_REF_TYPE" = tag
+          test "$GITHUB_REF_PROTECTED" = true
+          test "$GITHUB_REPOSITORY" = MrDabudi/hermes-codexbar-analytics
           python3 -IB .github/scripts/policy.py
           bash .github/scripts/check-policy.sh
 
@@ -40,12 +43,93 @@ jobs:
       stage: release
       macos: true
 
-  publish:
-    name: Опубликовать проверенный комплект
+  registry:
+    name: Собрать индекс GHCR из проверенных образов
     needs: verify
     if: needs.verify.result == 'success'
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 12
+    permissions:
+      actions: read
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.registry.outputs.digest }}
+    env:
+      TAG: ${{ github.ref_name }}
+      SHA: ${{ github.sha }}
+      IMAGE: ghcr.io/mrdabudi/hermes-codexbar-analytics
+    steps:
+      - name: Исключить повторную публикацию и откат версии
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MANIFEST: ${{ needs.verify.outputs.manifest }}
+        run: |
+          set -euo pipefail
+          [[ $MANIFEST =~ ^[0-9a-f]{64}$ ]]
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+            jq -e --arg tag "$TAG" '
+              def version: ltrimstr("v") | split(".") | map(tonumber);
+              all(.[][]; .tag_name != $tag and
+                (if .draft or .prerelease then true else (.tag_name | version) < ($tag | version) end))'
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: container-${{ github.sha }}-*
+          path: images
+          merge-multiple: true
+      - name: Проверить суммы, платформы и происхождение до входа в GHCR
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd images
+          for arch in amd64 arm64; do
+            sha256sum "$arch.tar" | cmp - "$arch.sha256"
+            docker image load -i "$arch.tar"
+            local_image="hermes-analytics-ci:$SHA-$arch"
+            docker image inspect "$local_image" | jq -e --arg arch "$arch" --arg sha "$SHA" --arg ver "${TAG#v}" '
+              length == 1 and (.[0] | .Os == "linux" and .Architecture == $arch and
+              (.Config.Labels | .["org.opencontainers.image.revision"] == $sha and
+                .["org.opencontainers.image.version"] == $ver and
+                .["org.opencontainers.image.source"] == "https://github.com/MrDabudi/hermes-codexbar-analytics"))'
+          done
+      - name: Войти в реестр токеном этого задания
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+      - id: registry
+        name: Опубликовать обе платформы и проверить индекс по дайджесту
+        shell: bash
+        run: |
+          set -euo pipefail
+          pins=()
+          for arch in amd64 arm64; do
+            ref="$IMAGE:sha-$SHA-$arch"
+            docker tag "hermes-analytics-ci:$SHA-$arch" "$ref"
+            docker push "$ref"
+            digest=$(docker buildx imagetools inspect "$ref" --format '{{.Manifest.Digest}}')
+            [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
+            # Не подставлять в индекс тег, который после push уже ссылается на другой образ.
+            docker image inspect "$ref" | jq -e --arg pin "$IMAGE@$digest" '
+              length == 1 and (.[0].RepoDigests | index($pin) != null)'
+            pins+=("$IMAGE@$digest")
+          done
+          version="$IMAGE:${TAG#v}"
+          docker buildx imagetools create --tag "$version" "${pins[@]}"
+          index=$(docker buildx imagetools inspect "$version" --format '{{.Manifest.Digest}}')
+          [[ $index =~ ^sha256:[0-9a-f]{64}$ ]]
+          docker buildx imagetools inspect "$IMAGE@$index" --raw |
+            jq -e --arg amd "${pins[0]#*@}" --arg arm "${pins[1]#*@}" '
+              [.manifests[] | [.platform.os, .platform.architecture, .digest]] | sort ==
+              [["linux", "amd64", $amd], ["linux", "arm64", $arm]]'
+          printf 'digest=%s\n' "$index" >> "$GITHUB_OUTPUT"
+
+  publish:
+    name: Проверить черновик и опубликовать неизменяемый выпуск
+    needs: [verify, registry]
+    if: needs.verify.result == 'success' && needs.registry.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       actions: read
       contents: write
@@ -53,19 +137,57 @@ jobs:
       # В задании с правом записи нет checkout и исполнения исходников приложения.
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
-          name: macos-arm64-${{ github.sha }}
+          name: release-${{ github.sha }}
           path: dist
-      - name: Проверить контрольные суммы и создать выпуск
+      - name: Сверить файлы до публикации и после скачивания
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GH_HOST: github.com
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
+          MANIFEST: ${{ needs.verify.outputs.manifest }}
+          DIGEST: ${{ needs.registry.outputs.digest }}
         run: |
+          set -euo pipefail
+          export LC_ALL=C
+          [[ $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && $DIGEST =~ ^sha256:[0-9a-f]{64}$ && $MANIFEST =~ ^[0-9a-f]{64}$ ]]
           cd dist
-          sha256sum --strict -c SHA256SUMS
-          shopt -s nullglob
-          archives=(hermes-analytics-v2-*-arm64.tar.gz)
-          test "${#archives[@]}" -eq 1
-          gh release create "$TAG" "${archives[0]}" SHA256SUMS --verify-tag --title "$TAG" --notes 'Комплект Mac с Apple Silicon. Локальная ad-hoc подпись; нотариализация Apple не выполнялась. Инструкция находится внутри архива.' --draft=false --prerelease=false --latest=true
+          name="Hermes-Analytics-${TAG#v}"
+          files=("$name-linux-amd64.tar.gz" "$name-linux-arm64.tar.gz" "$name-macos-arm64-cli.tar.gz" "$name-macos-arm64.dmg" hermes-analytics.js)
+          check_files() {
+            shopt -s dotglob nullglob
+            local all=(*) file
+            test "${#all[@]}" -eq "$((${#files[@]} + 1))"
+            for file in "${files[@]}" SHA256SUMS; do [[ -f $file && ! -L $file ]]; done
+            printf '%s  SHA256SUMS\n' "$MANIFEST" | sha256sum -c -
+            sha256sum "${files[@]}" | cmp - SHA256SUMS
+          }
+          check_files
+          sha256sum "${files[@]}" SHA256SUMS | sort -k2 > "$RUNNER_TEMP/expected"
+          notes="Mac с Apple Silicon, macOS 14+: перетащите приложение из DMG в Applications. Подпись ad-hoc, без Developer ID и нотариализации Apple. Gatekeeper может запретить запуск. Проверяйте SHA256SUMS.
+
+          Отдельно: CLI для macOS ARM64 и Linux AMD64/ARM64, плагин CodexBar.
+          Docker: ghcr.io/mrdabudi/hermes-codexbar-analytics:${TAG#v}
+          Индекс: ghcr.io/mrdabudi/hermes-codexbar-analytics@$DIGEST
+          Коммит: $GITHUB_SHA
+          [Установка и обновление](https://github.com/$GH_REPO/blob/$TAG/docs/installation.md)"
+          gh release create "$TAG" "${files[@]}" SHA256SUMS --verify-tag --draft --prerelease=false --title "Hermes Analytics ${TAG#v}" --notes "$notes"
+          api="repos/$GH_REPO/releases"
+          id=$(gh api --paginate --slurp "$api?per_page=100" | jq -er --arg tag "$TAG" '
+            [.[][] | select(.tag_name == $tag and .draft)] | select(length == 1) | .[0].id')
+          [[ $id =~ ^[0-9]+$ ]]
+          check_assets() {
+            gh api "$api/$id" | jq -er --arg tag "$TAG" --argjson draft "$1" '
+              select(.tag_name == $tag and .draft == $draft and .prerelease == false and ($draft or .immutable == true)) |
+              .assets | select(all(.[]; .state == "uploaded" and .size > 0 and (.digest | startswith("sha256:")))) |
+              .[] | (.digest | ltrimstr("sha256:")) + "  " + .name' | sort -k2 | cmp - "$RUNNER_TEMP/expected"
+          }
+          check_assets true
+          gh api --method PATCH "$api/$id" -F draft=false -F prerelease=false -f make_latest=true --silent
+          check_assets false
+          gh api "$api/latest" | jq -e --argjson id "$id" '.id == $id'
+          mkdir "$RUNNER_TEMP/verify"
+          gh release download "$TAG" --dir "$RUNNER_TEMP/verify"
+          cd "$RUNNER_TEMP/verify"
+          check_files

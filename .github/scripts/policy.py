@@ -107,8 +107,19 @@ def plan(env):
 
 
 def dev_plan(paths):
+    scan = any(p.startswith(".github/") for p in paths)
+    if paths & {
+        "scripts/distribution.py", "scripts/build-linux.sh", "scripts/report.sh", "docs/cli.md",
+        "scripts/rust-notices.sh", "frontend/vite.config.ts",
+        "tests/test_distribution.py", "tests/cli_archive.py", "docker/Dockerfile",
+        "docker/Dockerfile.dockerignore", "docker/report.sh", "tests/docker_report.py",
+        ".github/workflows/build.yml", ".github/workflows/release.yml",
+    }:
+        return "delivery", True, scan
     # В cli.rs есть платформозависимые запуск confirm-owner и вход в перенос истории.
-    native = any(p.startswith("backend/macos/") for p in paths) or bool(paths & {
+    native = any(p.startswith(("backend/macos/", "desktop/")) for p in paths) or bool(paths & {
+        "scripts/build-desktop.sh", "scripts/icon.swift", "tests/desktop.py", "tests/dmg.py",
+        "tests/DesktopPolicy.swift", "tests/ServiceChecks.swift", "tests/WindowChecks.swift",
         "backend/src/cli.rs",
         "scripts/build-macos.sh", "scripts/package-macos.sh", "scripts/manage.command",
         "docker/build-macos.sh", "docs/installation.md", "frontend/THIRD_PARTY.md", "LICENSE",
@@ -125,7 +136,7 @@ def dev_plan(paths):
         "frontend/tests/browser.mjs", "frontend/tests/live.mjs",
         "frontend/codexbar/hermes-analytics.js",
     })
-    return "browser" if browser else "fast", native, any(p.startswith(".github/") for p in paths)
+    return "browser" if browser else "fast", native, scan
 
 
 def main():

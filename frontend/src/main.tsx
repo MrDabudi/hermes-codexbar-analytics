@@ -7,6 +7,9 @@ import { Button, Box, Language, useText, Problem, Busy } from "./ui";
 import { Dashboard } from "./dashboard";
 import "./style.css";
 
+// Только подписи. В обоих клиентах остаётся один и тот же протокол привязки.
+const desktop = navigator.userAgent.includes("HermesAnalyticsDesktop/1");
+
 function App() {
   const [en, language] = useState(localStorage.getItem("language") === "en");
   const [dark, theme] = useState(
@@ -76,7 +79,7 @@ function Shell({
           <h1 className="mr-auto">
             Hermes <span>Analytics</span>
           </h1>
-          <Button variant="ghost" onClick={changeLanguage}>
+          <Button variant="ghost" className="text-foreground" onClick={changeLanguage}>
             {t("EN", "RU")}
           </Button>
           <Button
@@ -118,14 +121,21 @@ function Shell({
                       </p>
                     )}
                     <p>
-                      {t(
-                        "Подтвердите доверие в системном окне. При следующем открытии браузер войдёт автоматически.",
-                        "Confirm access in the system prompt. This browser will sign in automatically next time.",
-                      )}
+                      {desktop
+                        ? t(
+                            "Сверьте код и подтвердите доступ в системном окне. При следующем запуске приложение войдёт автоматически.",
+                            "Compare the code and confirm access in the system prompt. The app will sign in automatically next time.",
+                          )
+                        : t(
+                            "Подтвердите доверие в системном окне. При следующем открытии браузер войдёт автоматически.",
+                            "Confirm access in the system prompt. This browser will sign in automatically next time.",
+                          )}
                     </p>
                     <Button onClick={() => connect(true)}>
                       <ShieldCheck data-icon="inline-start" />
-                      {t("Доверять этому браузеру", "Trust this browser")}
+                      {desktop
+                        ? t("Доверять приложению", "Trust this app")
+                        : t("Доверять этому браузеру", "Trust this browser")}
                     </Button>
                   </>
                 )}
