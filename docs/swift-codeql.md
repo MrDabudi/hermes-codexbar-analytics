@@ -1,0 +1,12 @@
+# Swift в CodeQL
+
+Для [анализа](../.github/workflows/codeql.yml) и [сборки комплекта](../.github/workflows/build.yml) используются разные [стандартные исполнители GitHub](https://docs.github.com/en/actions/reference/runners/github-hosted-runners). Для публичного репозитория они бесплатны. У `macos-26-intel` для анализа больше оперативной памяти, и он не ждёт в общей с упаковкой очереди на Mac arm64. Упаковка и испытания приложения остаются на `macos-26` с Apple Silicon.
+
+На Intel `swiftc` собирает [помощник](../backend/macos/confirm-owner.swift), окно (`desktop/*.swift`) и [генератор значка](../scripts/icon.swift) отдельно, с прежней целью `arm64-apple-macosx14.0`. После компиляции `lipo` проверяет архитектуру всех трёх файлов. Они не запускаются и не входят в DMG. Ошибка компилятора или проверки архитектуры останавливает шаг.
+
+## Проверка
+
+- `python3 -IB -m unittest discover -s .github/tests -p test_swift_codeql.py -v` проверяет команды, цель, состав исходников и отказ на каждом из шести вызовов. Тест подменяет `xcrun`; он не заменяет проверку CodeQL на GitHub.
+- На GitHub сверить SHA checkout с ревизией анализа `/language:swift` (для PR — пробное слияние), успешное извлечение всех исходников, диагностику и итог Code Scanning. Сравнить отдельно время сборки и задания без очереди. До изменения: [push `main`](https://github.com/MrDabudi/hermes-codexbar-analytics/actions/runs/50295623074/job/155136519862) — 679/805 с; [PR в `main`](https://github.com/MrDabudi/hermes-codexbar-analytics/actions/runs/50286260680/job/155104874868) — 723/866 с.
+- [Последовательный опыт `0ce8a3a`](https://github.com/MrDabudi/hermes-codexbar-analytics/actions/runs/50335232756/job/155273204634): 732/862 с. Одна замена драйвера и режима оптимизации не сократила время на GitHub. Экстрактор видел все шесть производственных исходников из девяти Swift-файлов; ещё три — тестовые программы. Сопоставляйте состав с проверяемой ревизией: новый файл в `desktop/` должен добавляться в анализ автоматически.
+- [Три процесса параллельно](https://github.com/MrDabudi/hermes-codexbar-analytics/actions/runs/50341932887/job/155296526730): 778/902 с. [Один общий модуль](https://github.com/MrDabudi/hermes-codexbar-analytics/actions/runs/50348750874/job/155331012141): 1038/1226 с. Ни один из этих вариантов не ускорил проверку в замере, поэтому команды сборки и код утилит оставлены исходными. Время зависит от машины и версии SDK.
