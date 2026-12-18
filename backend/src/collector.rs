@@ -274,7 +274,9 @@ fn read(path: &Path, rules: &[Value], since: Option<(f64, i64)>) -> Result<Batch
     url.set_query(Some("mode=ro"));
     let db = Connection::open_with_flags(
         url.as_str(),
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
     db.busy_timeout(Duration::from_millis(350))?;
     db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; BEGIN;")?;

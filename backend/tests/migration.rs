@@ -3,6 +3,67 @@ use hermes_analytics::migration;
 use rusqlite::Connection;
 use serde_json::json;
 use std::{fs, os::unix::fs::PermissionsExt};
+
+#[test]
+fn invalid_catalog_is_not_an_absent_catalog() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let src = dir.path().join("v1");
+    let dest = dir.path().join("v2");
+    drop(Store::open(&src)?);
+    std::os::unix::fs::symlink("missing", src.join("catalog.json"))?;
+    assert!(migration::copy(&src, &dest).is_err());
+    assert!(!dest.exists());
+    Ok(())
+}
+#[test]
+fn migration_rejects_malformed_rate_before_creating_destination() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let src = dir.path().join("v1");
+    let dest = dir.path().join("v2");
+    drop(Store::open(&src)?);
+    let path = src.join("catalog.json");
+    let entries = json!([{"provider":"a","model":"b","rates":["1",false,null,null]}]);
+    fs::write(&path, entries.to_string())?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    assert!(migration::copy(&src, &dest).is_err());
+    assert!(!dest.exists());
+    Ok(())
+}
+
+#[test]
+fn migration_never_activates_an_unreadable_history() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    for (index, invalid) in [
+        "UPDATE sessions SET meta='{\"model\":\"not metadata\"}'",
+        "UPDATE series SET snapshot='{\"route\":42}'",
+        "UPDATE series SET pieces='[{\"sid\":\"not a measurement\"}]'",
+        "UPDATE series SET pieces='[] null'",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let src = dir.path().join(format!("from-{index}"));
+        let dest = dir.path().join(format!("to-{index}"));
+        let store = Store::open(&src)?;
+        let file = src.join("history.sqlite");
+        let db = Connection::open(&file)?;
+        db.execute_batch(
+            "INSERT INTO sources(src,profile) VALUES('hash','a');
+             INSERT INTO sessions VALUES('hash','test','{}');
+             INSERT INTO series VALUES('hash','test','key','{}','[]');",
+        )?;
+        assert_eq!(db.execute(invalid, [])?, 1);
+        assert!(store.rows().is_err());
+        drop((db, store));
+        let before = fs::read(&file)?;
+        assert!(migration::copy(&src, &dest).is_err(), "case {index}");
+        assert!(!dest.join(".analytics-v2").exists());
+        assert!(!dest.exists() || dest.join(".importing").is_file());
+        assert_eq!(fs::read(file)?, before);
+    }
+    Ok(())
+}
+
 #[test]
 fn wal_backup_is_private_idempotent_and_does_not_transfer_trust() {
     let dir = tempfile::tempdir().unwrap();
@@ -36,16 +97,18 @@ fn wal_backup_is_private_idempotent_and_does_not_transfer_trust() {
         );
     }
     assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&fs::read(dest.join("settings.json")).unwrap())
-            .unwrap(),
-        cfg
+        fs::read(dest.join("settings.json")).unwrap(),
+        serde_json::to_vec(&cfg).unwrap()
     );
+    let catalog = hermes_analytics::catalog::Catalog::open(
+        &dest,
+        std::path::Path::new("tests/fixtures/catalog.json"),
+    )
+    .unwrap();
+    assert_eq!(catalog.rates(), rates.as_array().unwrap());
     assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(
-            &fs::read(dest.join("catalog-v2.json")).unwrap()
-        )
-        .unwrap()["rates"],
-        rates
+        fs::read(dest.join("catalog-v2.json")).unwrap(),
+        serde_json::to_vec(&json!({"feeds":{},"rates":rates})).unwrap()
     );
     for key in ["card", "pair", "admin", "browser-trust.sqlite"] {
         assert!(!dest.join(key).exists());

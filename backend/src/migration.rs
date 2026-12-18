@@ -33,18 +33,9 @@ pub fn copy(from: &Path, to: &Path) -> Result<()> {
     }
     let settings = settings::load(from)?;
     let rates = from.join("catalog.json");
-    let catalog = if rates.try_exists()? {
-        settings::check(&rates, false)?;
-        ensure!(rates.metadata()?.len() < 64_000_000, "catalog size");
-        let entries: Vec<Value> = serde_json::from_slice(&fs::read(rates)?)?;
-        for item in &entries {
-            ensure!(
-                item["provider"].is_string()
-                    && item["model"].is_string()
-                    && item["rates"].as_array().is_some_and(|v| v.len() == 4),
-                "bad price"
-            );
-        }
+    let catalog = if let Some(bytes) = settings::read_input(&rates, 63_999_999, true)? {
+        let entries: Vec<Value> = serde_json::from_slice(&bytes)?;
+        crate::catalog::validate_rates(&entries)?;
         Some(serde_json::to_vec(&json!({"feeds":{},"rates":entries}))?)
     } else {
         None

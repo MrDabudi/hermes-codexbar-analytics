@@ -22,7 +22,8 @@ fn public_feeds() {
     }
     println!("{} providers with standard text rates", coverage.len());
     let required: Vec<String> =
-        serde_json::from_slice(&std::fs::read("tests/fixtures/coverage.json").unwrap()).unwrap();
+        serde_json::from_str(include_str!("fixtures/coverage.json")).unwrap();
+    assert!(!required.is_empty());
     for key in &required {
         let key = key.as_str();
         println!("{}: {:?}", key, coverage.get(key));
