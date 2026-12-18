@@ -2,6 +2,54 @@ use hermes_analytics::catalog::{Format, Routing, merge, parse};
 use hermes_analytics::report::{Snapshot, build};
 use serde_json::{Value, json};
 use std::collections::HashMap;
+
+#[test]
+fn local_json_requires_a_regular_file_and_private_cache() -> anyhow::Result<()> {
+    use hermes_analytics::catalog::Catalog;
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    let routes = dir.join("routes");
+    let cache = dir.join("catalog-v2.json");
+    let mut bytes = br#"{"feeds":[]}"#.to_vec();
+    bytes.resize(65535, b' ');
+    fs::write(&routes, &bytes)?;
+    Catalog::open(dir, &routes)?;
+    bytes.push(b' ');
+    fs::write(&routes, bytes)?;
+    assert!(Routing::load(&routes).is_err());
+    fs::write(&cache, br#"{"feeds":{},"rates":[]}"#)?;
+    fs::set_permissions(&cache, fs::Permissions::from_mode(0o600))?;
+    Catalog::open(dir, &fixture())?;
+    fs::set_permissions(&cache, fs::Permissions::from_mode(0o644))?;
+    assert!(Catalog::open(dir, &fixture()).is_err());
+    fs::remove_file(&cache)?;
+    std::os::unix::fs::symlink("missing", &cache)?;
+    assert!(Catalog::open(dir, &fixture()).is_err());
+    Ok(())
+}
+#[test]
+fn catalog_validates_each_stored_rate() -> anyhow::Result<()> {
+    use hermes_analytics::catalog::Catalog;
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("catalog-v2.json");
+    let mut data = json!({
+        "feeds": {},
+        "rates": [{"provider":"a","model":"b","rates":["1",2,null,null]}]
+    });
+    fs::write(&path, data.to_string())?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    let catalog = Catalog::open(tmp.path(), &fixture())?;
+    assert_eq!(catalog.rates(), data["rates"].as_array().unwrap());
+    for bad in [json!({}), json!(false), json!("-1"), json!("invalid")] {
+        data["rates"][0]["rates"][2] = bad;
+        fs::write(&path, data.to_string())?;
+        assert!(Catalog::open(tmp.path(), &fixture()).is_err());
+    }
+    Ok(())
+}
+
 fn fixture() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/catalog.json")
 }
@@ -135,7 +183,7 @@ fn partial_refresh_does_not_drop_history_or_retry_healthy_source() {
 fn replace_config_without_rebuilding() {
     let d = tempfile::tempdir().unwrap();
     let file = d.path().join("rules.json");
-    let mut cfg: Value = serde_json::from_slice(&std::fs::read(fixture()).unwrap()).unwrap();
+    let mut cfg: Value = serde_json::from_str(include_str!("fixtures/catalog.json")).unwrap();
     cfg["feeds"][1]["provider"] = json!("third-party");
     cfg["feeds"][1]["url"] = cfg["feeds"][0]["url"].clone();
     cfg["feeds"].as_array_mut().unwrap().remove(0);
@@ -157,7 +205,7 @@ fn successful_feed_retires_alias_but_keeps_history() {
     let r = rules();
     let raw = json!({"vendor-a":{"models":{"latest":{"cost":{"input":1,"output":2}}}}});
     let old = parse(&r.feeds[0], &raw, "2026-03-01", &r).unwrap();
-    let mut json: Value = serde_json::from_slice(&std::fs::read(fixture()).unwrap()).unwrap();
+    let mut json: Value = serde_json::from_str(include_str!("fixtures/catalog.json")).unwrap();
     json["providers"] = json!({});
     let r: Routing = serde_json::from_value(json).unwrap();
     let next = parse(&r.feeds[0], &raw, "2026-05-01", &r).unwrap();
@@ -190,7 +238,7 @@ fn full_refresh_compares_source_rows_not_removed_aliases() {
     use hermes_analytics::catalog::Catalog;
     let tmp = tempfile::tempdir().unwrap();
     let file = tmp.path().join("feeds.json");
-    let mut cfg: Value = serde_json::from_slice(&std::fs::read(fixture()).unwrap()).unwrap();
+    let mut cfg: Value = serde_json::from_str(include_str!("fixtures/catalog.json")).unwrap();
     cfg["feeds"].as_array_mut().unwrap().truncate(1);
     cfg["providers"] = json!({"fresh":["a","b","c"]});
     let feed = json!({"fresh":{"models":{"latest":{"cost":{"input":1,"output":2}}}}});

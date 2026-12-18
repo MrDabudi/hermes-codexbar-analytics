@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::{
     collections::HashSet,
     fs,
-    io::Write,
+    io::{Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
 };
@@ -170,7 +170,9 @@ pub fn validate(v: &Value) -> Result<()> {
     Ok(())
 }
 pub fn check(path: &Path, dir: bool) -> Result<()> {
-    let m = path.symlink_metadata()?;
+    check_private(&path.symlink_metadata()?, dir)
+}
+fn check_private(m: &fs::Metadata, dir: bool) -> Result<()> {
     ensure!(
         m.uid() == rustix::process::geteuid().as_raw()
             && m.mode() & 0o077 == 0
@@ -183,22 +185,41 @@ pub fn check(path: &Path, dir: bool) -> Result<()> {
     );
     Ok(())
 }
-pub fn load(dir: &Path) -> Result<Value> {
-    let path = dir.join("settings.json");
-    if !path.try_exists()? {
-        return Ok(defaults());
+// Check the opened file, not a previous lookup. A growing file must not yield a valid prefix.
+pub(crate) fn read_input(path: &Path, max: u64, private: bool) -> Result<Option<Vec<u8>>> {
+    use rustix::fs::{Mode, OFlags, open};
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+    let file = match open(path, flags, Mode::empty()) {
+        Ok(fd) => fs::File::from(fd),
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(e) => return Err(std::io::Error::from(e).into()),
+    };
+    let meta = file.metadata()?;
+    ensure!(meta.is_file() && meta.len() <= max, "invalid input file");
+    if private {
+        check_private(&meta, false)?;
     }
-    check(&path, false)?;
-    ensure!(path.metadata()?.len() <= 524288, "settings length");
-    let v = serde_json::from_slice(&fs::read(path)?)?;
+    let mut bytes = Vec::new();
+    file.take(max + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64 == meta.len(), "input length changed");
+    Ok(Some(bytes))
+}
+
+pub fn load(dir: &Path) -> Result<Value> {
+    let Some(bytes) = read_input(&dir.join("settings.json"), 524288, true)? else {
+        return Ok(defaults());
+    };
+    let v = serde_json::from_slice(&bytes)?;
     validate(&v)?;
     Ok(v)
 }
 pub fn save(dir: &Path, v: &Value) -> Result<()> {
     validate(v)?;
     let path = dir.join("settings.json");
-    if path.try_exists()? {
-        check(&path, false)?;
+    match path.symlink_metadata() {
+        Ok(meta) => check_private(&meta, false)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
     }
     let bytes = serde_json::to_vec(v)?;
     ensure!(bytes.len() <= 524288, "settings length");
@@ -238,4 +259,17 @@ pub fn card(dir: &Path) -> Result<String> {
         "invalid key"
     );
     Ok(key)
+}
+
+#[test]
+fn dangling_settings_are_not_missing() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    let config = dir.join("settings.json");
+    let cfg = load(dir)?;
+    std::os::unix::fs::symlink("missing", &config)?;
+    assert!(load(dir).is_err());
+    assert!(save(dir, &cfg).is_err());
+    assert!(config.is_symlink());
+    Ok(())
 }

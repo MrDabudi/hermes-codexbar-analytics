@@ -63,14 +63,24 @@ fn discover(roots: &[PathBuf]) -> BTreeMap<String, (String, PathBuf)> {
     let mut seen = HashSet::new();
     let mut found = BTreeMap::new();
     for root in roots {
-        let root = if let Ok(relative) = root.strip_prefix("~")
-            && let Some(home) = std::env::var_os("HOME")
-        {
-            PathBuf::from(home).join(relative)
+        let root = if let Ok(relative) = root.strip_prefix("~") {
+            let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+                continue;
+            };
+            if !home.is_absolute() {
+                continue;
+            }
+            home.join(relative)
         } else {
             root.clone()
         };
-        let mut profiles: Vec<_> = fs::read_dir(root.join("profiles"))
+        let Ok(root) = root.canonicalize() else {
+            continue;
+        };
+        // Explicit roots may be aliases. Automatic discovery must stay inside each root.
+        let within = |path: PathBuf| path.canonicalize().ok().filter(|p| p.starts_with(&root));
+        let mut profiles: Vec<_> = within(root.join("profiles"))
+            .and_then(|path| fs::read_dir(path).ok())
             .into_iter()
             .flatten()
             .flatten()
@@ -78,7 +88,10 @@ fn discover(roots: &[PathBuf]) -> BTreeMap<String, (String, PathBuf)> {
             .collect();
         profiles.sort();
         for dir in std::iter::once(&root).chain(&profiles) {
-            let Ok(path) = dir.join("state.db").canonicalize() else {
+            let Some(profile_dir) = within(dir.clone()) else {
+                continue;
+            };
+            let Some(path) = within(profile_dir.join("state.db")) else {
                 continue;
             };
             let Ok(stat) = path.metadata() else { continue };
@@ -305,22 +318,90 @@ fn update(before: Option<(String, String)>, snapshot: &Value) -> Result<Option<V
     let Some((raw, pieces)) = before else {
         return Ok(Some(initial(snapshot)));
     };
-    let old: Value = serde_json::from_str(&raw)?;
+    let old = Value::Object(history_record(&raw, false)?);
     if equivalent(&old, snapshot) {
         return Ok(None);
     }
     if let Some(part) = delta(&old, snapshot)? {
-        let mut pieces: Vec<Value> = serde_json::from_str(&pieces)?;
+        let mut checked = Vec::new();
+        observations(&pieces, |entry| checked.push(Value::Object(entry)))?;
         if !part.is_null() {
-            pieces.push(part);
+            checked.push(part);
         }
-        Ok(Some(Value::Array(pieces)))
+        Ok(Some(Value::Array(checked)))
     } else {
         let mut pieces = initial(snapshot);
         pieces[0]["timing"] = "corrected".into();
         Ok(Some(pieces))
     }
 }
+// Metadata and snapshots have fixed fields. Only the array of observations grows over time.
+const RECORD_LIMIT: usize = 64 * 1024;
+type Object = serde_json::Map<String, Value>;
+
+fn history_record(raw: &str, metadata: bool) -> Result<Object> {
+    ensure!(raw.len() <= RECORD_LIMIT, "history record size");
+    let fields: Object = serde_json::from_str(raw)?;
+    for (key, value) in &fields {
+        let valid = if metadata {
+            match key.as_str() {
+                "source" | "project" | "via" => value.is_string(),
+                "parent" | "reason" => value.is_null() || value.is_string(),
+                "start" | "kind" => value.is_number(),
+                "end" | "tools" => value.is_null() || value.is_number(),
+                "legacy" => value.is_boolean(),
+                _ => false,
+            }
+        } else {
+            match key.as_str() {
+                "provider" | "route" | "mode" | "model" | "task" | "origin" => value.is_string(),
+                "first" => value.is_null() || value.is_number(),
+                _ => measurement(key, value),
+            }
+        };
+        ensure!(valid, "invalid history field");
+    }
+    Ok(fields)
+}
+
+fn measurement(key: &str, value: &Value) -> bool {
+    match key {
+        "time" => value.as_f64().is_some_and(f64::is_finite),
+        "timing" => value.is_string(),
+        "actual" | "estimate" => {
+            value.is_null()
+                || ((value.is_number() || value.is_string())
+                    && decimal(value).is_ok_and(|n| n >= Decimal::ZERO))
+        }
+        _ => VECTOR.contains(&key) && value.as_i64().is_some_and(|n| n >= 0),
+    }
+}
+
+// Decode one observation at a time, retaining the original JSON numbers and decimal strings.
+struct Observations<F>(F);
+impl<'de, F: FnMut(Object)> serde::de::Visitor<'de> for Observations<F> {
+    type Value = ();
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("history observations")
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(mut self, mut seq: A) -> Result<(), A::Error> {
+        while let Some(part) = seq.next_element::<Object>()? {
+            if part.len() != VECTOR.len() + 2 || !part.iter().all(|(k, v)| measurement(k, v)) {
+                return Err(serde::de::Error::custom("invalid history observation"));
+            }
+            (self.0)(part);
+        }
+        Ok(())
+    }
+}
+
+fn observations(raw: &str, visit: impl FnMut(Object)) -> Result<()> {
+    let mut input = serde_json::Deserializer::from_str(raw);
+    serde::Deserializer::deserialize_seq(&mut input, Observations(visit))?;
+    input.end()?;
+    Ok(())
+}
+
 impl Store {
     pub fn open(state: &Path) -> Result<Self> {
         fs::DirBuilder::new()
@@ -450,10 +531,8 @@ impl Store {
         while let Some(row) = rows.next()? {
             let src: String = row.get(0)?;
             let sid: String = row.get(1)?;
-            let meta: serde_json::Map<String, Value> =
-                serde_json::from_str(&row.get::<_, String>(3)?)?;
-            let mut base: serde_json::Map<String, Value> =
-                serde_json::from_str(&row.get::<_, String>(5)?)?;
+            let meta = history_record(row.get_ref(3)?.as_str()?, true)?;
+            let mut base = history_record(row.get_ref(5)?.as_str()?, false)?;
             base.extend(meta);
             base.insert("profile".into(), row.get::<_, String>(2)?.into());
             base.insert("sid".into(), format!("{src}:{sid}").into());
@@ -465,13 +544,11 @@ impl Store {
             {
                 base.insert("parent".into(), format!("{src}:{parent}").into());
             }
-            let parts: Vec<serde_json::Map<String, Value>> =
-                serde_json::from_str(&row.get::<_, String>(6)?)?;
-            for part in parts {
+            observations(row.get_ref(6)?.as_str()?, |part| {
                 let mut out = base.clone();
                 out.extend(part);
                 result.push(Value::Object(out));
-            }
+            })?;
         }
         Ok(result)
     }
@@ -587,11 +664,13 @@ impl Store {
                 .optional()?;
             if current
                 .as_deref()
-                .map(serde_json::from_str::<Value>)
+                .map(|raw| history_record(raw, true).map(Value::Object))
                 .transpose()?
                 .is_none_or(|v| !equivalent(&v, &meta))
             {
-                tx.prepare_cached("INSERT INTO sessions VALUES(?,?,?) ON CONFLICT(src,sid) DO UPDATE SET meta=excluded.meta")?.execute(params![src,sid,meta.to_string()])?;
+                let raw = meta.to_string();
+                ensure!(raw.len() <= RECORD_LIMIT, "history record size");
+                tx.prepare_cached("INSERT INTO sessions VALUES(?,?,?) ON CONFLICT(src,sid) DO UPDATE SET meta=excluded.meta")?.execute(params![src,sid,raw])?;
             }
             let mut existing = tx
                 .prepare_cached("SELECT series,snapshot,pieces FROM series WHERE src=? AND sid=?")?
@@ -601,14 +680,10 @@ impl Store {
                 .collect::<rusqlite::Result<HashMap<_, _>>>()?;
             for (series, snapshot) in folded(rows)? {
                 if let Some(pieces) = update(existing.remove(&series), &snapshot)? {
+                    let raw = snapshot.to_string();
+                    ensure!(raw.len() <= RECORD_LIMIT, "history record size");
                     tx.prepare_cached("INSERT OR REPLACE INTO series VALUES(?,?,?,?,?)")?
-                        .execute(params![
-                            src,
-                            sid,
-                            series,
-                            snapshot.to_string(),
-                            pieces.to_string()
-                        ])?;
+                        .execute(params![src, sid, series, raw, pieces.to_string()])?;
                 }
             }
             for series in existing.keys() {
@@ -641,6 +716,14 @@ impl Store {
 pub(crate) fn normalize_copy(db: &mut Connection) -> Result<()> {
     db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA secure_delete=ON;")?;
     let tx = db.transaction()?;
+    // Не активируем копию, которую затем не сможет прочесть отчёт. Сами интервалы не переписываем.
+    {
+        let mut stmt = tx.prepare("SELECT pieces FROM series")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            observations(row.get_ref(0)?.as_str()?, |_| {})?;
+        }
+    }
     let rows = tx
         .prepare("SELECT rowid,series,snapshot FROM series")?
         .query_map([], |r| {
@@ -652,7 +735,7 @@ pub(crate) fn normalize_copy(db: &mut Connection) -> Result<()> {
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for (rowid, old, raw) in rows {
-        let mut s: Value = serde_json::from_str(&raw)?;
+        let mut s = Value::Object(history_record(&raw, false)?);
         let provider = s["provider"].as_str().unwrap_or_default().to_owned();
         for key in ["provider", "model", "mode", "task"] {
             if let Some(value) = s[key].as_str() {
@@ -685,7 +768,7 @@ pub(crate) fn normalize_copy(db: &mut Connection) -> Result<()> {
         .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for (id, raw) in sessions {
-        let mut meta: Value = serde_json::from_str(&raw)?;
+        let mut meta = Value::Object(history_record(&raw, true)?);
         for key in ["source", "project", "reason"] {
             if let Some(value) = meta[key].as_str() {
                 meta[key] = json!(collector::label(value));
