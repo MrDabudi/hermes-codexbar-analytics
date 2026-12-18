@@ -11,42 +11,52 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 
 
 class SwiftCodeQL(unittest.TestCase):
-    def compile_step(self, status):
+    def compile_step(self, fail_at=0):
         script = step("codeql.yml", "xcrun swiftc")
+        # Учитываем границы аргументов даже в пути с пробелами.
+        record = r'''calls=0
+xcrun() {
+    calls=$((calls+1))
+    printf '%s\t' "$@"
+    printf '\n'
+    if [[ $calls == "$FAIL_AT" ]]; then return 42; fi
+}
+'''
         with tempfile.TemporaryDirectory() as tmp:
             return subprocess.run(
-                ["/bin/bash", "-ec", 'xcrun() { printf "%s\\n" "$*"; return "$STATUS"; }\n' + script],
-                cwd=ROOT, env={"PATH": tmp, "RUNNER_TEMP": tmp, "STATUS": str(status)},
+                ["/bin/bash", "-ec", record + script],
+                cwd=ROOT, env={"PATH": tmp, "RUNNER_TEMP": tmp + "/output path", "FAIL_AT": str(fail_at)},
                 capture_output=True, text=True, timeout=10, check=False,
             )
 
-    def test_compiles_all_production_sources_in_one_invocation(self):
-        result = self.compile_step(0)
+    def test_cross_compiles_all_production_sources_and_checks_each_output(self):
+        result = self.compile_step()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(len(result.stdout.splitlines()), 1)
-        args = result.stdout.split()
-        self.assertEqual(args[0], "swiftc")
-        self.assertEqual([a for a in args if a.startswith("-O")], ["-Onone"])
-        self.assertIn("-whole-module-optimization", args)
-        self.assertIn("-parse-as-library", args)
-        self.assertEqual(args[args.index("-D") + 1], "AS_LIBRARY")
+        calls = [line.rstrip("\t").split("\t") for line in result.stdout.splitlines()]
+        builds = [args for args in calls if args[0] == "swiftc"]
+        self.assertEqual(len(builds), 3)
+        outputs = set()
+        for args in builds:
+            self.assertEqual(args[args.index("-target") + 1], "arm64-apple-macosx14.0")
+            outputs.add(args[args.index("-o") + 1])
+        self.assertEqual(len(outputs), 3)
+        self.assertCountEqual([args for args in calls if args[0] != "swiftc"],
+                              [["lipo", path, "-verify_arch", "arm64"] for path in outputs])
         self.assertCountEqual(
-            [a for a in args if a.endswith(".swift")],
+            [a for args in builds for a in args if a.endswith(".swift")],
             [str(p.relative_to(ROOT)) for path in ("desktop", "backend/macos", "scripts")
              for p in (ROOT / path).glob("*.swift")],
         )
 
-    def test_compiler_failure_stops_analysis(self):
-        self.assertNotEqual(self.compile_step(42).returncode, 0)
+    def test_failure_at_any_stage_stops_the_step(self):
+        for position in range(1, 7):
+            with self.subTest(position=position):
+                result = self.compile_step(fail_at=position)
+                self.assertEqual(result.returncode, 42, result.stderr)
+                self.assertEqual(len(result.stdout.splitlines()), position)
 
-    def test_library_switch_only_removes_the_two_entry_point_attributes(self):
-        for path, build in [("backend/macos/confirm-owner.swift", "scripts/package-macos.sh"),
-                            ("scripts/icon.swift", "scripts/build-desktop.sh")]:
-            with self.subTest(source=path):
-                source = (ROOT / path).read_text()
-                self.assertEqual(source.count("#if"), 1)
-                self.assertIn("#if !AS_LIBRARY\n@main\n#endif", source)
-                self.assertIn("static func main()", source)
-                invocation, = [line for line in (ROOT / build).read_text().splitlines() if path in line]
-                self.assertNotIn("AS_LIBRARY", invocation)
-                self.assertIn("-parse-as-library", invocation)
+    def test_only_the_scanner_uses_intel(self):
+        workflows = ROOT / ".github/workflows"
+        self.assertIn("matrix.language == 'swift' && 'macos-26-intel' || 'ubuntu-24.04'",
+                      (workflows / "codeql.yml").read_text())
+        self.assertIn("runs-on: macos-26\n", (workflows / "build.yml").read_text())
