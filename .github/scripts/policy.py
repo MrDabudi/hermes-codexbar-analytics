@@ -133,7 +133,7 @@ def dev_plan(paths):
     browser = bool(paths & {
         "backend/src/access.rs", "backend/src/server.rs", "backend/src/migration.rs", "backend/src/cli.rs",
         "frontend/src/access.ts", "frontend/src/main.tsx", "frontend/src/settings.tsx",
-        "frontend/tests/browser.mjs", "frontend/tests/live.mjs",
+        "frontend/tests/browser.mjs", "frontend/tests/live.mjs", "frontend/tests/provider.mjs",
         "frontend/codexbar/hermes-analytics.js",
     })
     return "browser" if browser else "fast", native, scan

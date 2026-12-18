@@ -102,6 +102,10 @@ class Stages(unittest.TestCase):
         self.change("frontend/src/main.tsx")
         self.plan(self.merge(), "browser")
 
+    def test_test_provider_is_a_live_browser_input(self):
+        self.change("frontend/tests/provider.mjs")
+        self.plan(self.merge(), "browser")
+
     def test_native_authorization_and_migration_entry(self):
         self.change("backend/src/cli.rs")
         self.plan(self.merge(), "browser", macos=True)
