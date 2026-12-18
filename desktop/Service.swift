@@ -42,6 +42,11 @@ import Foundation
     var port: Int { saved?.port ?? 18765 }
     var profile: URL? { saved.map { URL(fileURLWithPath: $0.profile, isDirectory: true) } }
 
+    func identityFile(for origin: URL) throws -> URL {
+        guard address == origin, let port = origin.port, owned(base, directory: true) else { throw DesktopError.storage }
+        return base.appendingPathComponent("desktop-\(port).sealed")
+    }
+
     private func prepare() throws -> URL {
         let marker = base.appendingPathComponent(".v2")
         if !files.fileExists(atPath: base.path) {

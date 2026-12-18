@@ -3,8 +3,52 @@ import { beforeEach, expect, test, vi } from "vitest";
 import { Access } from "../src/access";
 
 beforeEach(() => {
+  vi.unstubAllGlobals();
   vi.stubGlobal("indexedDB", new IDBFactory());
 });
+test("the Mac window never opens the WebCrypto key store, including on restart and self-revocation", async () => {
+  const open = vi.spyOn(indexedDB, "open");
+  let paired = false;
+  const key = { publicKey: "B" + "a".repeat(86), temporary: false };
+  const postMessage = vi.fn(async (command: string | object) => {
+    if (command === "login") return paired ? key : null;
+    if (command === "enroll") return key;
+    if (command === "forget") {
+      paired = false;
+      return null;
+    }
+    return "signed";
+  });
+  vi.stubGlobal("webkit", { messageHandlers: { hermesIdentity: { postMessage } } });
+  const purposes: string[] = [];
+  const display = vi.fn();
+  vi.stubGlobal("fetch", async (path: string, init: RequestInit) => {
+    const body = JSON.parse(String(init.body));
+    if (path.endsWith("/challenge")) {
+      expect(body.publicKey).toBe(key.publicKey);
+      purposes.push(body.purpose);
+      return Response.json({ id: "nonce", challenge: "AQID", phrase: paired ? "" : "match" });
+    }
+    if (path.endsWith("/revoke")) return Response.json({ revoked: true });
+    expect(body).toEqual({ id: "nonce", signature: "signed" });
+    paired = true;
+    return Response.json({ token: "synthetic", deviceId: "desktop", expiresIn: 60 });
+  });
+  const app = new Access(() => {});
+  expect(await app.login()).toBe(false);
+  expect(open).not.toHaveBeenCalled();
+  expect(await app.enroll(display)).toBe(true);
+  const restarted = new Access(() => {});
+  expect(await restarted.login()).toBe(true);
+  expect(purposes).toEqual(["enroll", "login"]);
+  expect(display).toHaveBeenCalledExactlyOnceWith("match");
+  expect(postMessage).toHaveBeenCalledWith({ purpose: "login", id: "nonce", challenge: "AQID", phrase: "" });
+  await restarted.revoke("desktop");
+  expect(postMessage).toHaveBeenCalledWith("forget");
+  expect(await restarted.login()).toBe(false);
+  expect(open).not.toHaveBeenCalled();
+});
+
 test("synthetic device: explicit enrollment proves possession over decoded bytes, then silent login reuses the same key", async () => {
   const nonce = crypto.getRandomValues(new Uint8Array(32));
   const purposes: string[] = [];

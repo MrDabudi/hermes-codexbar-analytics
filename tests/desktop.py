@@ -47,23 +47,45 @@ def service_checks(helpers, resources, *, window=False, snapshot=None):
 set -eu
 test "$#" = 1
 case "$1" in ????-????-????) ;; *) exit 2 ;; esac
-if [ ! -f "${0%/*}/declined" ]; then
-  touch "${0%/*}/declined"
+printf 'confirm\\n' >> "${0%/*}/calls"
+if [ -f "${0%/*}/decline" ]; then
+  mv "${0%/*}/decline" "${0%/*}/declined"
   exit 1
 fi
 sleep 1
 ''')
             prompt.chmod(0o700)
             helpers = sandbox
-        checks = ["desktop/Window.swift", "tests/WindowChecks.swift"] if window else ["tests/ServiceChecks.swift"]
+        checks = ["desktop/Identity.swift", "desktop/Window.swift", "tests/WindowChecks.swift"] if window else ["tests/ServiceChecks.swift"]
         subprocess.run([
             "xcrun", "swiftc", "-warnings-as-errors", "-target", "arm64-apple-macosx14.0",
             "-module-cache-path", str(home / "swift"), "desktop/Policy.swift", "desktop/Service.swift",
             *checks, "-o", test,
         ], cwd=ROOT, env=env, timeout=150, check=True)
         extra = [snapshot.resolve()] if snapshot and window else []
-        subprocess.run([test, home, helpers, resources, str(port), str(occupied.getsockname()[1]), *extra],
-                       cwd=home, env=env, timeout=60, check=True)
+        command = [test, home, helpers, resources, str(port), str(occupied.getsockname()[1])]
+        if window:
+            reference = home / "Library/Application Support/Hermes Analytics v2" / f"desktop-{port}.sealed"
+            for phase, count in [("first", 1), ("reopen", 1), ("retry", 3)]:
+                if phase == "retry":
+                    (helpers / "decline").touch(exist_ok=False)
+                subprocess.run([*command, phase, *(extra if phase == "first" else [])],
+                               cwd=home, env=env, timeout=60, check=True)
+                assert (helpers / "calls").read_text().splitlines() == ["confirm"] * count, phase
+                if phase == "first" and reference.exists():
+                    assert not reference.is_symlink() and reference.stat().st_mode & 0o777 == 0o600
+                    assert reference.stat().st_nlink == 1
+                    # Отдельная проверка: ссылка даже на правильный файл не даёт вход.
+                    backup = reference.rename(home / "synthetic-reference")
+                    reference.symlink_to(backup)
+                    subprocess.run([*command, "unsafe"], cwd=home, env=env, timeout=60, check=True)
+                    assert reference.is_symlink() and (helpers / "calls").read_text().splitlines() == ["confirm"]
+                    reference.unlink()
+                    backup.rename(reference)
+                if phase == "reopen":
+                    assert not reference.exists() and not reference.is_symlink()
+        else:
+            subprocess.run(command, cwd=home, env=env, timeout=60, check=True)
         assert source.read_bytes() == before
         assert not (home / "Library/LaunchAgents").exists()
         occupied.setblocking(False)

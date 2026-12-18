@@ -111,7 +111,7 @@ function Devices({ api }: { api: Access }) {
   }, [api]);
   const time = (s: number) => new Date(s * 1000).toLocaleString(t("ru", "en"));
   return (
-    <Box title={t("Доступ браузеров", "Browser access")}>
+    <Box title={t("Доступ к аналитике", "Analytics access")}>
       {error ? (
         <Problem retry={() => load()} />
       ) : !list ? (
@@ -121,7 +121,9 @@ function Devices({ api }: { api: Access }) {
           <div key={d.id} className="line py-1">
             <div className="mr-auto">
               <b>
-                {d.id === api.device ? t("Этот браузер", "This browser") : d.id}
+                {d.id !== api.device ? d.id : api.desktop
+                  ? t("Это приложение", "This app")
+                  : t("Этот браузер", "This browser")}
               </b>
               <small className="block">
                 {t("Привязан", "Enrolled")}: {time(d.created)} ·{" "}

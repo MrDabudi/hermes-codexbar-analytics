@@ -7,9 +7,6 @@ import { Button, Box, Language, useText, Problem, Busy } from "./ui";
 import { Dashboard } from "./dashboard";
 import "./style.css";
 
-// Только подписи. В обоих клиентах остаётся один и тот же протокол привязки.
-const desktop = navigator.userAgent.includes("HermesAnalyticsDesktop/1");
-
 function App() {
   const [en, language] = useState(localStorage.getItem("language") === "en");
   const [dark, theme] = useState(
@@ -53,6 +50,7 @@ function Shell({
   >("checking");
   const [phrase, show] = useState("");
   const [api] = useState(() => new Access(() => set("denied")));
+  const desktop = api.desktop;
   async function connect(enroll = false) {
     set("checking");
     show("");
@@ -141,15 +139,25 @@ function Shell({
                   <Busy />
                 ) : (
                   <>
-                    {state === "error" && <Problem retry={() => connect()} />}
+                    {state === "error" && (desktop ? (
+                      <div role="alert" className="stack">
+                        {t(
+                          "Не удалось проверить ключ приложения или связаться со службой. Разблокируйте Mac и повторите проверку.",
+                          "Could not use the app key or reach the local service. Unlock your Mac and retry.",
+                        )}
+                        <Button variant="outline" onClick={() => connect()}>
+                          {t("Проверить снова", "Check again")}
+                        </Button>
+                      </div>
+                    ) : <Problem retry={() => connect()} />)}
                     {state !== "new" && state !== "error" && (
                       <p role="alert" className="text-[var(--danger)]">{feedback[state]}</p>
                     )}
                     <p>
                       {desktop
                         ? t(
-                            "Чтобы открыть отчёты и настройки на этом Mac, подтвердите, что это вы.",
-                            "Confirm it’s you to open reports and settings on this Mac.",
+                            "Подтвердите вход один раз. На Mac с Secure Enclave в следующий раз отчёты откроются автоматически.",
+                            "Confirm once. On a Mac with Secure Enclave, reports will open automatically next time.",
                           )
                         : t(
                             "Разрешите этому браузеру открывать отчёты и настройки на вашем Mac.",
@@ -158,8 +166,8 @@ function Shell({
                     </p>
                     <p>
                       {t(
-                        "После нажатия кнопки здесь появится код. Сверьте его с кодом в окне macOS. Если они совпадают, используйте Touch ID или пароль Mac.",
-                        "Click below to see a code. Compare it with the code in the macOS prompt. If they match, use Touch ID or your Mac password.",
+                        "Нажмите кнопку и сравните код на экране с кодом в окне macOS. Если они совпадают, используйте Touch ID или пароль Mac.",
+                        "Click below and compare the code here with the one in the macOS prompt. If they match, use Touch ID or your Mac password.",
                       )}
                     </p>
                     <Button onClick={() => connect(true)}>
@@ -169,7 +177,10 @@ function Shell({
                         : t("Доверять этому браузеру", "Trust this browser")}
                     </Button>
                     <small>
-                      {t(
+                      {desktop ? t(
+                        "Пароль вводите только в системном окне с совпадающим кодом. Доступ к «Связке ключей» для входа не нужен.",
+                        "Only enter your password in the system prompt with the matching code. You don’t need to grant Keychain access to sign in.",
+                      ) : t(
                         "Пароль вводите только в окне macOS. Hermes Analytics его не получает.",
                         "Only enter your password in the macOS prompt. Hermes Analytics never receives it.",
                       )}
