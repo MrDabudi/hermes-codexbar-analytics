@@ -49,21 +49,28 @@ function Shell({
 }) {
   const t = useText();
   const [state, set] = useState<
-    "checking" | "new" | "denied" | "error" | "open"
+    "checking" | "new" | "denied" | "declined" | "blocked" | "busy" | "error" | "open"
   >("checking");
   const [phrase, show] = useState("");
   const [api] = useState(() => new Access(() => set("denied")));
   async function connect(enroll = false) {
     set("checking");
     show("");
+    let receivedCode = false;
     try {
-      set((await (enroll ? api.enroll(show) : api.login())) ? "open" : "new");
+      const ok = enroll
+        ? await api.enroll((code) => {
+            receivedCode = true;
+            show(code);
+          })
+        : await api.login();
+      set(ok ? "open" : "new");
     } catch (e) {
-      set(
-        e instanceof HttpError && [401, 403].includes(e.status)
-          ? "denied"
-          : "error",
-      );
+      if (e instanceof HttpError && e.status === 403)
+        set(receivedCode ? "declined" : "blocked");
+      else if (e instanceof HttpError && e.status === 401)
+        set(enroll ? "busy" : "denied");
+      else set("error");
     } finally {
       show("");
     }
@@ -71,6 +78,21 @@ function Shell({
   useEffect(() => {
     void connect();
   }, []);
+  const feedback = {
+    denied: t("Подтвердите вход заново на этом Mac.", "Sign in again on this Mac."),
+    declined: t(
+      "macOS не подтвердила вход. Если запрос не появился, разблокируйте Mac и повторите попытку.",
+      "macOS did not confirm sign-in. If no prompt appeared, unlock your Mac and try again.",
+    ),
+    blocked: t(
+      "Служба отклонила запрос до подтверждения. Откройте панель по адресу службы и повторите вход.",
+      "The service rejected the request before confirmation. Open the dashboard at the service address and try again.",
+    ),
+    busy: t(
+      "Не удалось завершить вход. Закройте предыдущий запрос macOS и повторите попытку через минуту.",
+      "Sign-in could not finish. Close any previous macOS prompt and try again in a minute.",
+    ),
+  };
   return (
     <>
       <header className="mast">
@@ -97,46 +119,61 @@ function Shell({
       ) : (
         <main>
           <div className="gate">
-            <Box title={t("Доступ с этого Mac", "Access from this Mac")}>
+            <Box title={t("Вход в Hermes Analytics", "Sign in to Hermes Analytics")}>
               <div className="stack">
                 {phrase ? (
-                  <div role="status">
+                  <div role="status" className="stack">
+                    <strong className="text-center font-mono text-2xl tracking-wider">{phrase}</strong>
                     {t(
-                      "Сверьте фразу в системном окне",
-                      "Compare this phrase with the system prompt",
+                      "Сверьте код с запросом macOS. Если код совпадает, используйте Touch ID или пароль Mac. Если нет — отмените запрос.",
+                      "Compare this code with the macOS prompt. If it matches, use Touch ID or your Mac password. Otherwise, cancel.",
                     )}
-                    <strong className="block text-xl">{phrase}</strong>
+                    {api.temporary && (
+                      <small>
+                        {t(
+                          "Ключ не удалось сохранить. При следующем открытии понадобится новое подтверждение.",
+                          "The key could not be saved. You’ll need to confirm again next time.",
+                        )}
+                      </small>
+                    )}
                   </div>
                 ) : state === "checking" ? (
                   <Busy />
                 ) : (
                   <>
                     {state === "error" && <Problem retry={() => connect()} />}
-                    {state === "denied" && (
-                      <p role="alert">
-                        {t(
-                          "Доступ закрыт. Чтобы подключиться снова, подтвердите привязку.",
-                          "Access is closed. Confirm enrollment to reconnect.",
-                        )}
-                      </p>
+                    {state !== "new" && state !== "error" && (
+                      <p role="alert" className="text-[var(--danger)]">{feedback[state]}</p>
                     )}
                     <p>
                       {desktop
                         ? t(
-                            "Сверьте код и подтвердите доступ в системном окне. При следующем запуске приложение войдёт автоматически.",
-                            "Compare the code and confirm access in the system prompt. The app will sign in automatically next time.",
+                            "Чтобы открыть отчёты и настройки на этом Mac, подтвердите, что это вы.",
+                            "Confirm it’s you to open reports and settings on this Mac.",
                           )
                         : t(
-                            "Подтвердите доверие в системном окне. При следующем открытии браузер войдёт автоматически.",
-                            "Confirm access in the system prompt. This browser will sign in automatically next time.",
+                            "Разрешите этому браузеру открывать отчёты и настройки на вашем Mac.",
+                            "Allow this browser to open reports and settings on your Mac.",
                           )}
+                    </p>
+                    <p>
+                      {t(
+                        "После нажатия кнопки здесь появится код. Сверьте его с кодом в окне macOS. Если они совпадают, используйте Touch ID или пароль Mac.",
+                        "Click below to see a code. Compare it with the code in the macOS prompt. If they match, use Touch ID or your Mac password.",
+                      )}
                     </p>
                     <Button onClick={() => connect(true)}>
                       <ShieldCheck data-icon="inline-start" />
                       {desktop
-                        ? t("Доверять приложению", "Trust this app")
+                        ? t("Подтвердить вход в macOS", "Confirm with macOS")
                         : t("Доверять этому браузеру", "Trust this browser")}
                     </Button>
+                    <small>
+                      {t(
+                        "Пароль вводите только в окне macOS. Hermes Analytics его не получает.",
+                        "Only enter your password in the macOS prompt. Hermes Analytics never receives it.",
+                      )}
+                    </small>
                   </>
                 )}
               </div>

@@ -21,8 +21,14 @@ function stored(
       db.close();
       const get = store.get("browser");
       get.onsuccess = () => {
-        if (candidate === null) store.delete("browser");
-        else if (candidate && !get.result) store.add(candidate, "browser");
+        try {
+          if (candidate === null) store.delete("browser");
+          else if (candidate && !get.result) store.add(candidate, "browser");
+        } catch (error) {
+          // WebKit can reject cloning a CryptoKey before it starts a write.
+          tx.abort();
+          reject(error);
+        }
       };
       tx.onabort = () => reject(tx.error);
       tx.oncomplete = () => resolve(get.result ?? candidate ?? undefined);
@@ -45,7 +51,9 @@ async function request<T>(
     credentials: "omit",
     mode: "same-origin",
     redirect: "error",
-    referrerPolicy: "no-referrer",
+    // WebKit suppresses the POST Origin with no-referrer. Only send the local root.
+    referrer: body ? "/" : "",
+    referrerPolicy: body ? "same-origin" : "no-referrer",
     signal: AbortSignal.timeout(path === base + "finish" ? 120000 : 30000),
     headers: {
       ...(body ? { "Content-Type": "application/json" } : {}),
@@ -59,11 +67,15 @@ async function request<T>(
 type Session = { deviceId: string; token: string; expiresIn: number };
 export class Access {
   private session?: Session;
+  private windowKeys?: CryptoKeyPair;
   private deadline = 0;
   private epoch = 0;
   constructor(private lock: () => void) {}
   get device() {
     return this.session?.deviceId;
+  }
+  get temporary() {
+    return !!this.windowKeys;
   }
   async login() {
     return this.authenticate("login");
@@ -76,11 +88,22 @@ export class Access {
     show?: (s: string) => void,
   ) {
     const start = this.epoch;
-    let keys = await stored();
-    if (!keys && purpose === "enroll")
-      keys = await stored(
-        await crypto.subtle.generateKey(algorithm, false, ["sign", "verify"]),
-      );
+    let keys = this.windowKeys ?? (await stored());
+    if (!keys && purpose === "enroll") {
+      const candidate = await crypto.subtle.generateKey(algorithm, false, [
+        "sign", "verify",
+      ]);
+      try {
+        keys = await stored(candidate);
+      } catch (error) {
+        if (!(error instanceof DOMException) || error.name !== "DataCloneError")
+          throw error;
+        // Keep the non-exportable key in this window. The same signature and owner
+        // confirmation are still required; never serialize private key material.
+        this.windowKeys = candidate;
+        keys = candidate;
+      }
+    }
     if (!keys) return false;
     const publicKey = encode(
       await crypto.subtle.exportKey("raw", keys.publicKey),
@@ -190,7 +213,8 @@ export class Access {
       // Ответ мог пропасть после записи: при самоотзыве локальный доступ закрывается в любом случае.
       if (self) {
         this.clear();
-        await stored(null);
+        if (this.windowKeys) this.windowKeys = undefined;
+        else await stored(null);
       }
     }
   }

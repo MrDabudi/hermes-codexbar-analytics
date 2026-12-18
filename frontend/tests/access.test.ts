@@ -1,4 +1,4 @@
-import { IDBFactory } from "fake-indexeddb";
+import { IDBFactory, IDBObjectStore } from "fake-indexeddb";
 import { beforeEach, expect, test, vi } from "vitest";
 import { Access } from "../src/access";
 
@@ -11,6 +11,10 @@ test("synthetic device: explicit enrollment proves possession over decoded bytes
   let pub = "";
   let phrase = "";
   const fetcher = vi.fn(async (path: string, init: RequestInit) => {
+    expect(init.mode).toBe("same-origin");
+    expect(init.redirect).toBe("error");
+    expect(init.referrerPolicy).toBe("same-origin");
+    expect(init.referrer).toBe("/");
     const body = JSON.parse(String(init.body));
     if (path === "/api/v2/access/challenge") {
       purposes.push(body.purpose);
@@ -55,6 +59,46 @@ test("synthetic device: explicit enrollment proves possession over decoded bytes
   expect(client.device).toBe("browser");
   expect(await new Access(() => {}).login()).toBe(true);
   expect(purposes).toEqual(["enroll", "login"]);
+});
+test("a non-persistable WebKit key still requires approval and is confined to this window", async () => {
+  const purposes: string[] = [];
+  let allowed = false;
+  let pub = "";
+  vi.stubGlobal("fetch", async (path: string, init: RequestInit) => {
+    if (path.endsWith("/challenge")) {
+      const request = JSON.parse(String(init.body));
+      pub ||= request.publicKey;
+      expect(request.publicKey).toBe(pub);
+      purposes.push(request.purpose);
+      return Response.json({ id: "i", challenge: "AQID", phrase: "match" });
+    }
+    if (!allowed) return new Response(null, { status: 403 });
+    if (path.endsWith("/revoke")) return Response.json({ revoked: true });
+    return Response.json({ token: "synthetic", deviceId: "temp", expiresIn: 60 });
+  });
+  const add = vi.spyOn(IDBObjectStore.prototype, "add").mockImplementation(() => {
+    throw new DOMException("Key cannot be cloned", "DataCloneError");
+  });
+  try {
+    const api = new Access(() => {});
+    const show = vi.fn();
+    await expect(api.enroll(show)).rejects.toMatchObject({ status: 403 });
+    expect(show).toHaveBeenCalledWith("match");
+    expect(api.device).toBeUndefined();
+    expect(api.temporary).toBe(true);
+    allowed = true;
+    expect(await api.enroll(show)).toBe(true);
+    expect(await api.login()).toBe(true);
+    expect(await new Access(() => {}).login()).toBe(false);
+    expect(purposes).toEqual(["enroll", "enroll", "login"]);
+    expect(add).toHaveBeenCalledTimes(1);
+    expect(add.mock.calls[0][0].privateKey.extractable).toBe(false);
+    await api.revoke("temp");
+    expect(api.temporary).toBe(false);
+    expect(await api.login()).toBe(false);
+  } finally {
+    add.mockRestore();
+  }
 });
 test("synthetic restart: concurrent reads renew once; a rejected settings write is never replayed; revoke forgets this profile", async () => {
   let logins = 0,

@@ -2,6 +2,7 @@
 
 import argparse
 import pathlib
+import shutil
 import socket
 import sqlite3
 import subprocess
@@ -36,6 +37,24 @@ def service_checks(helpers, resources, *, window=False, snapshot=None):
             free.bind(("127.0.0.1", 0))
             port = free.getsockname()[1]
         test = home / "desktop-checks"
+        if window:
+            # Only the isolated test server sees this stand-in for the macOS prompt.
+            sandbox = home / "helpers"
+            sandbox.mkdir(mode=0o700)
+            shutil.copy2(helpers / "hermes-analytics", sandbox / "hermes-analytics")
+            prompt = sandbox / "confirm-owner"
+            prompt.write_text('''#!/bin/sh
+set -eu
+test "$#" = 1
+case "$1" in ????-????-????) ;; *) exit 2 ;; esac
+if [ ! -f "${0%/*}/declined" ]; then
+  touch "${0%/*}/declined"
+  exit 1
+fi
+sleep 1
+''')
+            prompt.chmod(0o700)
+            helpers = sandbox
         checks = ["desktop/Window.swift", "tests/WindowChecks.swift"] if window else ["tests/ServiceChecks.swift"]
         subprocess.run([
             "xcrun", "swiftc", "-warnings-as-errors", "-target", "arm64-apple-macosx14.0",
