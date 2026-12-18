@@ -1,0 +1,113 @@
+name: Проверки по этапам
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+  push:
+    branches: [integration, main]
+
+permissions:
+  contents: read
+
+# Даже редактура текста создаёт новую группу проверок. Она должна выдать свой итог.
+# В общей ветке заканчиваем текущую проверку, оставляя один ожидающий запуск.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  route:
+    name: Маршрут и политика
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      stage: ${{ steps.plan.outputs.stage }}
+      macos: ${{ steps.plan.outputs.macos }}
+      scan: ${{ steps.plan.outputs.scan }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # Поля события передаются только как данные. В outputs попадают фиксированные значения плана.
+      - name: Проверить маршрут, ревизии и состав изменений
+        id: plan
+        shell: bash
+        env:
+          PR_HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          PR_BASE_REPOSITORY: ${{ github.event.pull_request.base.repo.full_name }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_DELETED: ${{ toJSON(github.event.deleted) }}
+        run: python3 -IB .github/scripts/policy.py plan | tee -a "$GITHUB_OUTPUT"
+      - name: Подтвердить зелёную integration перед сборкой
+        if: steps.plan.outputs.stage == 'candidate'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python3 -IB .github/scripts/integration.py
+      - name: Проверить политику и синтаксис workflows
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: bash .github/scripts/check-policy.sh
+
+  build:
+    needs: route
+    if: needs.route.outputs.stage != 'docs' && needs.route.outputs.stage != 'main'
+    uses: ./.github/workflows/build.yml
+    with:
+      stage: ${{ needs.route.outputs.stage }}
+      macos: ${{ fromJSON(needs.route.outputs.macos) }}
+
+  scan:
+    needs: route
+    if: needs.route.outputs.scan == 'true'
+    permissions:
+      contents: read
+      security-events: write
+    uses: ./.github/workflows/codeql.yml
+
+  gate:
+    name: >-
+      ${{ github.event_name == 'push' && github.ref_name == 'integration' && 'CI / integration' ||
+      github.event_name == 'push' && 'CI / main' ||
+      github.base_ref == 'integration' && 'CI / fast' || 'CI' }}
+    if: always()
+    needs: [route, build, scan]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      contents: read
+      actions: read
+    env:
+      ROUTE: ${{ needs.route.result }}
+      STAGE: ${{ needs.route.outputs.stage }}
+      SCAN: ${{ needs.route.outputs.scan }}
+      BUILD: ${{ needs.build.result }}
+      SECURITY: ${{ needs.scan.result }}
+    steps:
+      - name: Сверить план и результаты
+        shell: bash
+        run: |
+          test "$ROUTE" = success
+          case "$STAGE:$BUILD:$SCAN:$SECURITY" in
+            docs:skipped:false:skipped|main:skipped:false:skipped) ;;
+            fast:success:false:skipped|browser:success:false:skipped|delivery:success:false:skipped) ;;
+            fast:success:true:success|browser:success:true:success|delivery:success:true:success) ;;
+            integration:success:false:skipped|candidate:success:false:skipped) ;;
+            *) exit 1 ;;
+          esac
+          if [[ "$GITHUB_BASE_REF" == main ]]; then test "$STAGE" = candidate; fi
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        if: needs.route.outputs.stage == 'candidate'
+        with:
+          persist-credentials: false
+      - name: Повторно проверить SHA и статус integration перед допуском
+        if: needs.route.outputs.stage == 'candidate'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python3 -IB .github/scripts/integration.py

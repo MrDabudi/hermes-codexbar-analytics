@@ -4,3 +4,4 @@
 !backend/Cargo.toml
 !backend/src/*.rs
 !backend/pricing-routes.json
+!scripts/rust-notices.sh

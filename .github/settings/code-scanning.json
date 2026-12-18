@@ -1,0 +1,43 @@
+{
+  "name": "code-scanning-gate",
+  "target": "branch",
+  "enforcement": "active",
+  "bypass_actors": [],
+  "conditions": {
+    "ref_name": {
+      "include": ["refs/heads/main"],
+      "exclude": []
+    }
+  },
+  "rules": [
+    {
+      "type": "code_scanning",
+      "parameters": {
+        "code_scanning_tools": [
+          {
+            "tool": "CodeQL",
+            "security_alerts_threshold": "high_or_higher",
+            "alerts_threshold": "errors"
+          }
+        ]
+      }
+    },
+    {
+      "type": "required_status_checks",
+      "parameters": {
+        "required_status_checks": [
+          {"context": "CI / integration", "integration_id": 15368},
+          {"context": "CI", "integration_id": 15368},
+          {"context": "CodeQL (actions)", "integration_id": 15368},
+          {"context": "CodeQL (c-cpp)", "integration_id": 15368},
+          {"context": "CodeQL (javascript-typescript)", "integration_id": 15368},
+          {"context": "CodeQL (python)", "integration_id": 15368},
+          {"context": "CodeQL (rust)", "integration_id": 15368},
+          {"context": "CodeQL (swift)", "integration_id": 15368}
+        ],
+        "strict_required_status_checks_policy": true,
+        "do_not_enforce_on_create": false
+      }
+    }
+  ]
+}

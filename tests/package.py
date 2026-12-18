@@ -48,6 +48,8 @@ with tempfile.TemporaryDirectory() as name:
     manifest = {line.split("  ", 1)[1] for line in (rc / "SHA256SUMS").read_text().splitlines()}
     assert files == manifest | {"SHA256SUMS"}
     assert (rc / "README.md").read_bytes() == (root / "docs/installation.md").read_bytes()
+    assert b"axum" in (app / "RUST-NOTICES.txt").read_bytes()
+    assert b"react-dom" in (app / "web/assets/licenses.txt").read_bytes()
     assert not any(f.is_symlink() for f in rc.rglob("*"))
     assert (rc / "hermes-analytics.js").read_bytes() == (
         root / "frontend/codexbar/hermes-analytics.js"

@@ -1,0 +1,210 @@
+name: Проверки компонентов
+
+on:
+  workflow_call:
+    inputs:
+      stage:
+        type: string
+        required: true
+      macos:
+        type: boolean
+        required: true
+    outputs:
+      manifest:
+        description: SHA-256 общего файла контрольных сумм
+        value: ${{ jobs.assemble.outputs.manifest }}
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Rust и React
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    env:
+      COMPOSE_PROJECT_NAME: ha-ci-${{ github.run_id }}-${{ github.run_attempt }}
+      STAGE: ${{ inputs.stage }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ inputs.stage == 'candidate' && github.event.pull_request.head.sha || '' }}
+          persist-credentials: false
+      - name: Проверить Rust и React
+        # UID 0 с cap_drop=ALL не обходит DAC у checkout Linux-runner.
+        # Готовим только новые игнорируемые каталоги вывода, не меняя исходники.
+        env:
+          TMPDIR: ${{ runner.temp }}
+          EXPECTED: ${{ inputs.stage == 'candidate' && github.event.pull_request.head.sha || github.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED"
+          test -d frontend
+          test ! -L frontend
+          test ! -e frontend/dist
+          test ! -L frontend/dist
+          test ! -e frontend/test-results
+          test ! -L frontend/test-results
+          sudo install -d -o 0 -g 0 -m 0755 frontend/dist frontend/test-results
+          case "$STAGE" in
+            fast) bash scripts/check.sh --fast ;;
+            browser|integration|delivery|candidate|release) bash scripts/check.sh ;;
+            *) exit 1 ;;
+          esac
+      - name: Проверить опубликованные справочники тарифов
+        if: inputs.stage == 'candidate'
+        shell: bash
+        run: |
+          set -euo pipefail
+          source docker/build-env.sh
+          "${compose[@]}" run --rm --no-deps rust cargo test --locked --test public_feeds -- --ignored --nocapture
+      - name: Удалить только ресурсы этого задания
+        if: always()
+        run: docker --context default compose -f docker/compose.yaml -p "$COMPOSE_PROJECT_NAME" down --volumes --remove-orphans
+
+  macos:
+    name: Комплект Mac arm64
+    if: inputs.macos
+    runs-on: macos-26
+    timeout-minutes: 30
+    env:
+      EXPECTED: ${{ inputs.stage == 'candidate' && github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ inputs.stage == 'candidate' && github.event.pull_request.head.sha || '' }}
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '22.23.5'
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - name: Инструменты сборки
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED"
+          test "$(uname -sm)" = 'Darwin arm64'
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup default 1.100.1
+          npm install --global --ignore-scripts --no-audit --no-fund pnpm@10.28.2
+      - name: Проверить установку, приложение из DMG, WebKit и CLI
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: |
+          bash scripts/build-desktop.sh
+          git diff --exit-code
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: inputs.stage == 'candidate' || inputs.stage == 'release'
+        with:
+          name: delivery-${{ env.EXPECTED }}-macos-arm64
+          path: out/parts/delivery-${{ env.EXPECTED }}-macos-arm64
+          if-no-files-found: error
+          retention-days: 7
+
+  packages:
+    name: CLI и образ Linux ${{ matrix.arch }}
+    if: inputs.stage == 'delivery' || inputs.stage == 'candidate' || inputs.stage == 'release'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env:
+      EXPECTED: ${{ inputs.stage == 'candidate' && github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ inputs.stage == 'candidate' && github.event.pull_request.head.sha || '' }}
+          persist-credentials: false
+      - name: Проверить образ, его экспорт и распакованный CLI
+        env:
+          TMPDIR: ${{ runner.temp }}
+          ARCH: ${{ matrix.arch }}
+          HCA_IMAGE: hermes-analytics-ci:${{ env.EXPECTED }}-${{ matrix.arch }}
+          HCA_EXPORT_IMAGE: '1'
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED"
+          bash scripts/build-linux.sh "$ARCH"
+          git diff --exit-code
+          cd out/images
+          sha256sum --strict -c "$ARCH.sha256"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: inputs.stage == 'candidate' || inputs.stage == 'release'
+        with:
+          name: delivery-${{ env.EXPECTED }}-linux-${{ matrix.arch }}
+          path: out/parts/delivery-${{ env.EXPECTED }}-linux-${{ matrix.arch }}
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: inputs.stage == 'release'
+        with:
+          name: container-${{ env.EXPECTED }}-${{ matrix.arch }}
+          path: out/images
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 2
+
+  assemble:
+    name: Сверить и собрать файлы одной ревизии
+    needs: [linux, macos, packages]
+    if: inputs.stage == 'candidate' || inputs.stage == 'release'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      EXPECTED: ${{ inputs.stage == 'candidate' && github.event.pull_request.head.sha || github.sha }}
+    outputs:
+      manifest: ${{ steps.bundle.outputs.manifest }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ inputs.stage == 'candidate' && github.event.pull_request.head.sha || '' }}
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: delivery-${{ env.EXPECTED }}-*
+          path: out/parts
+          merge-multiple: false
+      - id: bundle
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED"
+          python3 -IB scripts/distribution.py collect
+          cd out/release
+          sha256sum --strict -c SHA256SUMS
+          sha256sum SHA256SUMS | awk '{print "manifest=" $1}' >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: release-${{ env.EXPECTED }}
+          path: out/release
+          if-no-files-found: error
+          retention-days: 7
+
+  gate:
+    name: Состав проверок
+    if: always()
+    needs: [linux, macos, packages, assemble]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    env:
+      STAGE: ${{ inputs.stage }}
+      REQUIRE_MAC: ${{ toJSON(inputs.macos) }}
+      LINUX: ${{ needs.linux.result }}
+      MACOS: ${{ needs.macos.result }}
+      PACKAGES: ${{ needs.packages.result }}
+      ASSEMBLE: ${{ needs.assemble.result }}
+    steps:
+      - shell: bash
+        run: |
+          test "$LINUX" = success
+          case "$STAGE:$REQUIRE_MAC:$MACOS:$PACKAGES:$ASSEMBLE" in
+            fast:false:skipped:skipped:skipped|browser:false:skipped:skipped:skipped|integration:false:skipped:skipped:skipped) ;;
+            fast:true:success:skipped:skipped|browser:true:success:skipped:skipped) ;;
+            delivery:true:success:success:skipped) ;;
+            candidate:true:success:success:success|release:true:success:success:success) ;;
+            *) exit 1 ;;
+          esac
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then test "$STAGE" = release; fi

@@ -19,9 +19,14 @@ compile(){
     pnpm install --frozen-lockfile --ignore-scripts
     pnpm check
   )
-  MACOSX_DEPLOYMENT_TARGET=14.0 cargo rustc --manifest-path backend/Cargo.toml \
+  # Rust сохраняет пути исходников даже в release. Передаём аргументы без разбиения по пробелам.
+  local flags
+  printf -v flags '%s\037%s\037%s' "--remap-path-prefix=$PWD=/src" \
+    "--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo" "--remap-path-prefix=$work=/build"
+  CARGO_ENCODED_RUSTFLAGS="$flags" MACOSX_DEPLOYMENT_TARGET=14.0 cargo rustc --manifest-path backend/Cargo.toml \
     --locked --target aarch64-apple-darwin --target-dir "$work/target" \
     --release --lib --crate-type staticlib -- --print=native-static-libs
   cp "$work/target/aarch64-apple-darwin/release/libhermes_analytics.a" "$work/link/libha.a"
+  bash scripts/rust-notices.sh backend/Cargo.toml aarch64-apple-darwin > "$work/link/RUST-NOTICES.txt"
 }
 source scripts/package-macos.sh
