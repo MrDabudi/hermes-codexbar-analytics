@@ -6,7 +6,12 @@ import { createInterface } from "node:readline";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import assert from "node:assert/strict";
-import vm from "node:vm";
+import { randomBytes } from "node:crypto";
+import { plugin } from "./provider.mjs";
+import "../codexbar/hermes-analytics.js";
+
+assert.equal(plugin.id, "hermes-analytics");
+assert(!("defineProvider" in globalThis));
 const dir = mkdtempSync("/tmp/ha-");
 const state = dir + "/state",
   src = dir + "/synthetic";
@@ -34,6 +39,9 @@ const cfg = {
   ],
 };
 writeFileSync(state + "/settings.json", JSON.stringify(cfg), { mode: 0o600 });
+// Ключ только этой синтетической службы; HTTP не получает содержимое файла.
+const token = randomBytes(32).toString("base64url");
+writeFileSync(state + "/card", token, { mode: 0o600, flag: "wx" });
 let child, url;
 async function start() {
   child = spawn(
@@ -55,6 +63,8 @@ async function start() {
   const lines = createInterface({ input: child.stdout });
   const res = await Promise.race([once(lines, "line"), once(child, "exit")]);
   assert.equal(typeof res[0], "string", "No local service");
+  assert.match(res[0], /^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}$/);
+  assert.equal(new URL(res[0]).origin, res[0]);
   if (url) assert.equal(res[0], url);
   url = res[0];
   lines.close();
@@ -180,19 +190,17 @@ try {
   console.log(
     "trusted login, reports, settings, revoke, no external traffic: OK",
   );
-  let plugin;
-  vm.runInNewContext(readFileSync("codexbar/hermes-analytics.js", "utf8"), {
-    defineProvider: (p) => (plugin = p),
-  });
-  const token = readFileSync(state + "/card", "utf8").trim();
+  assert(readFileSync(state + "/card", "utf8") === token, "card changed");
   const ctx = {
     settings: {
       get: (k) => (k === "BASE_URL" ? url : k === "PERIOD" ? "7d" : null),
     },
     http: {
       getJSON: async (u) => {
-        assert.equal(new URL(u).origin, url);
+        const endpoint = url + "/api/v1/codexbar?period=7d";
+        assert(u === endpoint || u === endpoint + "&prices=reference");
         const r = await fetch(u, {
+          redirect: "error",
           headers: { Authorization: "Bearer " + token },
         });
         assert.equal(r.status, 200);
