@@ -46,7 +46,7 @@ plutil -insert NSAppTransportSecurity -dictionary "$info"
 plutil -insert NSAppTransportSecurity.NSAllowsLocalNetworking -bool true "$info"
 plutil -lint "$info"
 compiler=(xcrun swiftc -target arm64-apple-macosx14.0 -O -module-cache-path "$work/cache" -file-prefix-map "$PWD=/src")
-"${compiler[@]}" scripts/icon.swift -o "$work/icon"
+"${compiler[@]}" -parse-as-library scripts/icon.swift -o "$work/icon"
 "$work/icon" "$work/AppIcon.iconset"
 iconutil -c icns -o "$res/AppIcon.icns" "$work/AppIcon.iconset"
 "${compiler[@]}" desktop/Policy.swift tests/DesktopPolicy.swift -o "$work/policy"

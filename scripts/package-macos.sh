@@ -11,7 +11,7 @@ archive="out/hermes-analytics-v2-$rev-arm64.tar.gz"
 compile
 app=$work/rc/app
 xcrun --sdk "$sdk_name" clang -O2 -arch arm64 -mmacosx-version-min=14.0 -Wl,-dead_strip backend/macos/main.c "$work/link/libha.a" -framework CoreFoundation -liconv -lm -o "$app/hermes-analytics"
-xcrun swiftc -target arm64-apple-macosx14.0 -O -module-cache-path "$work/swift-cache" backend/macos/confirm-owner.swift -o "$app/confirm-owner"
+xcrun swiftc -target arm64-apple-macosx14.0 -O -parse-as-library -module-cache-path "$work/swift-cache" backend/macos/confirm-owner.swift -o "$app/confirm-owner"
 # В отладочной таблице линковщика остаётся абсолютный путь к временной libha.a.
 for bin in "$app/hermes-analytics" "$app/confirm-owner"; do
   xcrun strip -S -x "$bin"
