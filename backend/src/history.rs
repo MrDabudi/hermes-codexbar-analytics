@@ -339,6 +339,12 @@ fn update(before: Option<(String, String)>, snapshot: &Value) -> Result<Option<V
 const RECORD_LIMIT: usize = 64 * 1024;
 type Object = serde_json::Map<String, Value>;
 
+fn encode_record(record: &Value) -> Result<String> {
+    let raw = record.to_string();
+    ensure!(raw.len() <= RECORD_LIMIT, "history record size");
+    Ok(raw)
+}
+
 fn history_record(raw: &str, metadata: bool) -> Result<Object> {
     ensure!(raw.len() <= RECORD_LIMIT, "history record size");
     let fields: Object = serde_json::from_str(raw)?;
@@ -668,8 +674,7 @@ impl Store {
                 .transpose()?
                 .is_none_or(|v| !equivalent(&v, &meta))
             {
-                let raw = meta.to_string();
-                ensure!(raw.len() <= RECORD_LIMIT, "history record size");
+                let raw = encode_record(&meta)?;
                 tx.prepare_cached("INSERT INTO sessions VALUES(?,?,?) ON CONFLICT(src,sid) DO UPDATE SET meta=excluded.meta")?.execute(params![src,sid,raw])?;
             }
             let mut existing = tx
@@ -680,8 +685,7 @@ impl Store {
                 .collect::<rusqlite::Result<HashMap<_, _>>>()?;
             for (series, snapshot) in folded(rows)? {
                 if let Some(pieces) = update(existing.remove(&series), &snapshot)? {
-                    let raw = snapshot.to_string();
-                    ensure!(raw.len() <= RECORD_LIMIT, "history record size");
+                    let raw = encode_record(&snapshot)?;
                     tx.prepare_cached("INSERT OR REPLACE INTO series VALUES(?,?,?,?,?)")?
                         .execute(params![src, sid, series, raw, pieces.to_string()])?;
                 }
@@ -760,7 +764,7 @@ pub(crate) fn normalize_copy(db: &mut Connection) -> Result<()> {
         };
         tx.execute(
             "UPDATE series SET snapshot=?,series=? WHERE rowid=?",
-            params![s.to_string(), key, rowid],
+            params![encode_record(&s)?, key, rowid],
         )?;
     }
     let sessions = tx
@@ -776,7 +780,7 @@ pub(crate) fn normalize_copy(db: &mut Connection) -> Result<()> {
         }
         tx.execute(
             "UPDATE sessions SET meta=? WHERE rowid=?",
-            params![meta.to_string(), id],
+            params![encode_record(&meta)?, id],
         )?;
     }
     tx.commit()?;

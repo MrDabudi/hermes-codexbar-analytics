@@ -64,6 +64,56 @@ fn migration_never_activates_an_unreadable_history() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn check_normalized_size(sql: &str, label: &str, filler: &str) -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let src = dir.path().join("v1");
+    Connection::open(dir.path().join("state.db"))?.execute_batch(
+        "CREATE TABLE sessions(id,started_at,input_tokens,output_tokens);
+         INSERT INTO sessions VALUES('test',100,7,0);",
+    )?;
+    Store::open(&src)?.sync(&[dir.path().to_owned()], &[], true)?;
+    let file = src.join("history.sqlite");
+    // После замены короткого пути на метку итоговый JSON занимает 64 КиБ или на байт больше.
+    let mut record = json!({(label): "? · 0123456789", (filler): ""});
+    let padding = 64 * 1024 - record.to_string().len();
+    record[label] = json!("/a");
+    for extra in [0, 1] {
+        let dest = dir.path().join(format!("v2-{extra}"));
+        record[filler] = json!("x".repeat(padding + extra));
+        let db = Connection::open(&file)?;
+        assert_eq!(db.execute(sql, [record.to_string()])?, 1);
+        drop(db);
+        assert_eq!(Store::open(&src)?.rows()?[0][label], "/a");
+        let before = fs::read(&file)?;
+        let result = migration::copy(&src, &dest);
+        assert_eq!(fs::read(&file)?, before);
+        if extra == 0 {
+            result?;
+            assert!(dest.join(".analytics-v2").is_file());
+            let rows = Store::open(&dest)?.rows()?;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["total"], 7);
+            assert_eq!(rows[0][filler].as_str().unwrap().len(), padding);
+            assert_ne!(rows[0][label], "/a");
+        } else {
+            assert_eq!(result.unwrap_err().to_string(), "history record size");
+            assert!(!dest.join(".analytics-v2").exists());
+            assert!(dest.join(".importing").is_file());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn normalized_metadata_must_fit_before_activation() -> anyhow::Result<()> {
+    check_normalized_size("UPDATE sessions SET meta=?", "source", "project")
+}
+
+#[test]
+fn normalized_snapshot_must_fit_before_activation() -> anyhow::Result<()> {
+    check_normalized_size("UPDATE series SET snapshot=?", "model", "task")
+}
+
 #[test]
 fn wal_backup_is_private_idempotent_and_does_not_transfer_trust() {
     let dir = tempfile::tempdir().unwrap();
