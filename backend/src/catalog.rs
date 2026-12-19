@@ -51,11 +51,8 @@ fn valid(s: &str) -> bool {
 }
 impl Routing {
     pub fn load(path: &Path) -> Result<Self> {
-        ensure!(
-            path.symlink_metadata()?.is_file() && path.metadata()?.len() < 65536,
-            "bad route config"
-        );
-        let cfg: Self = serde_json::from_slice(&fs::read(path)?)?;
+        let bytes = crate::settings::read_input(path, 65_535, false)?.context("missing routes")?;
+        let cfg: Self = serde_json::from_slice(&bytes)?;
         let mut urls = std::collections::BTreeSet::new();
         ensure!(cfg.feeds.len() <= 16, "too many feeds");
         for feed in &cfg.feeds {
@@ -264,6 +261,24 @@ pub fn parse(feed: &Feed, data: &Value, day: &str, routes: &Routing) -> Result<V
     );
     Ok(out)
 }
+pub(crate) fn validate_rates(entries: &[Value]) -> Result<()> {
+    for item in entries {
+        id(item)?;
+        let rates = |v: &Value| {
+            v.as_array().is_some_and(|rates| {
+                rates.len() == 4 && rates.iter().all(|r| r.is_null() || unit(r, 1).is_some())
+            })
+        };
+        ensure!(rates(&item["rates"]), "bad price");
+        if let Some(high) = item.get("high").filter(|v| !v.is_null()) {
+            ensure!(
+                rates(high) && item["threshold"].as_i64().is_some_and(|n| n > 0),
+                "bad price tier"
+            );
+        }
+    }
+    Ok(())
+}
 fn id(v: &Value) -> Result<(&str, &str, &str, &str)> {
     Ok((
         v["provider"].as_str().context("provider")?,
@@ -393,12 +408,10 @@ const STORE: &str = "catalog-v2.json";
 impl Catalog {
     pub fn open(dir: &Path, config: &Path) -> Result<Self> {
         let path = dir.join(STORE);
-        let journal = if path.try_exists()? {
-            ensure!(
-                path.symlink_metadata()?.is_file() && path.metadata()?.len() <= 128_000_000,
-                "bad catalog storage"
-            );
-            serde_json::from_slice(&fs::read(path)?)?
+        let journal = if let Some(bytes) = crate::settings::read_input(&path, 128_000_000, true)? {
+            let journal: Journal = serde_json::from_slice(&bytes)?;
+            validate_rates(&journal.rates)?;
+            journal
         } else {
             Journal::default()
         };
