@@ -3,18 +3,28 @@ import http.client
 import json
 import pathlib
 import plistlib
+import re
 import socket
 import sqlite3
 import subprocess
 import sys
+import tarfile
 import tempfile
 from contextlib import closing
 
 P = pathlib.Path
-root = P.cwd()
-artifact = P(sys.argv[1]).resolve(strict=True)
-if not __debug__ or not (root / "backend/Cargo.lock").is_file():
+root = P(__file__).resolve().parents[1]
+if not __debug__ or P.cwd() != root or not (root / "backend/Cargo.lock").is_file():
     sys.exit("Запустите из корня проекта без -O.")
+rev = subprocess.check_output(["git", "rev-parse", "--short=12", "HEAD"], text=True).strip()
+if not re.fullmatch(r"[0-9a-f]{12,64}", rev):
+    sys.exit("Не определена ревизия сборки.")
+expected = f"out/hermes-analytics-v2-{rev}-arm64.tar.gz"
+artifact = root / expected
+if sys.argv[1:] != [expected]:
+    sys.exit("Ожидается архив текущей сборки в out/.")
+if artifact.parent.is_symlink() or artifact.is_symlink() or not artifact.is_file():
+    sys.exit("Нет обычного файла архива в out/.")
 with tempfile.TemporaryDirectory() as name:
     tmp = P(name)
     home = tmp / "home"
@@ -28,7 +38,16 @@ with tempfile.TemporaryDirectory() as name:
         "TMPDIR": str(tmp),
         "HERMES_HOME": str(src),
     }
-    subprocess.run(["tar", "-xzf", artifact, "-C", tmp], env=env, check=True)
+    with tarfile.open(artifact, "r:gz") as archive:
+        for member in archive:
+            path = P(member.name)
+            if (
+                not path.is_relative_to("rc")
+                or ".." in path.parts
+                or not (member.isdir() or member.isfile())
+            ):
+                sys.exit("Неверная структура комплекта rc.")
+        archive.extractall(tmp, filter="data")
     rc = tmp / "rc"
     app = rc / "app"
     base = home / "Library/Application Support/Hermes Analytics v2"
@@ -42,11 +61,11 @@ with tempfile.TemporaryDirectory() as name:
     def manage(*args):
         return run(rc / "manage.command", *args)
 
-    assert "команды:" in manage().lower() and not base.exists()
-    run("shasum", "-a", "256", "-c", "SHA256SUMS")
     files = {f.relative_to(rc).as_posix() for f in rc.rglob("*") if f.is_file()}
     manifest = {line.split("  ", 1)[1] for line in (rc / "SHA256SUMS").read_text().splitlines()}
     assert files == manifest | {"SHA256SUMS"}
+    run("shasum", "-a", "256", "-c", "SHA256SUMS")
+    assert (rc / "manage.command").read_bytes() == (root / "scripts/manage.command").read_bytes()
     assert (rc / "README.md").read_bytes() == (root / "docs/installation.md").read_bytes()
     assert b"axum" in (app / "RUST-NOTICES.txt").read_bytes()
     assert b"react-dom" in (app / "web/assets/licenses.txt").read_bytes()
@@ -57,6 +76,7 @@ with tempfile.TemporaryDirectory() as name:
     assert (app / "pricing-routes.json").read_bytes() == (root / "backend/pricing-routes.json").read_bytes()
     for bin in ["hermes-analytics", "confirm-owner"]:
         run("codesign", "--verify", app / bin)
+    assert "команды:" in manage().lower() and not base.exists()
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -161,6 +181,4 @@ with tempfile.TemporaryDirectory() as name:
     print("update and offline retirement preserve history, card, config")
     assert not (home / "Library/LaunchAgents").exists()
     print("synthetic lifecycle complete")
-    subprocess.run(
-        [sys.executable, "-B", root / "tests/usage.py", app / "hermes-analytics"], env=env, check=True
-    )
+    subprocess.run([sys.executable, "-IB", root / "tests/usage.py"], cwd=tmp, env=env, check=True)
