@@ -1,6 +1,7 @@
 """Проверяем аргументы шага CodeQL без компиляции и запуска приложения."""
 
 import pathlib
+import shlex
 import subprocess
 import tempfile
 import unittest
@@ -11,6 +12,14 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 
 
 class SwiftCodeQL(unittest.TestCase):
+    def test_swift_pr_requests_file_coverage_at_init(self):
+        workflow = (ROOT / ".github/workflows/codeql.yml").read_text()
+        init, = [s for s in workflow.split("\n      - ") if "uses: github/codeql-action/init@" in s]
+        self.assertIn(
+            "        env:\n          CODEQL_ACTION_FILE_COVERAGE_ON_PRS: ${{ matrix.language == 'swift' }}\n",
+            init,
+        )
+
     def compile_step(self, fail_at=0):
         script = step("codeql.yml", "xcrun swiftc")
         # Учитываем границы аргументов даже в пути с пробелами.
@@ -46,6 +55,11 @@ xcrun() {
             [a for args in builds for a in args if a.endswith(".swift")],
             [str(p.relative_to(ROOT)) for path in ("desktop", "backend/macos", "scripts")
              for p in (ROOT / path).glob("*.swift")],
+        )
+        self.assertCountEqual(
+            [shlex.split(line)[-1] for line in result.stderr.splitlines()
+             if line.startswith("Swift desktop: ")],
+            [a for args in builds for a in args if a.startswith("desktop/") and a.endswith(".swift")],
         )
 
     def test_failure_at_any_stage_stops_the_step(self):

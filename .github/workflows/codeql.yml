@@ -42,6 +42,8 @@ jobs:
           persist-credentials: false
       - name: Инициализировать анализ
         uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        env:
+          CODEQL_ACTION_FILE_COVERAGE_ON_PRS: ${{ matrix.language == 'swift' }}
         with:
           languages: ${{ matrix.language }}
           build-mode: ${{ matrix.language == 'swift' && 'manual' || 'none' }}
@@ -55,9 +57,11 @@ jobs:
           xcrun swiftc -disallow-use-new-driver -target arm64-apple-macosx14.0 -O \
             -module-cache-path "$RUNNER_TEMP/codeql-swift-module-cache" \
             backend/macos/confirm-owner.swift -o "$RUNNER_TEMP/confirm-owner-codeql"
+          desktop_sources=(desktop/*.swift)
+          printf 'Swift desktop: %q\n' "${desktop_sources[@]}" >&2
           xcrun swiftc -disallow-use-new-driver -target arm64-apple-macosx14.0 -O -parse-as-library \
             -module-cache-path "$RUNNER_TEMP/codeql-swift-module-cache" \
-            desktop/*.swift -o "$RUNNER_TEMP/hermes-desktop-codeql"
+            "${desktop_sources[@]}" -o "$RUNNER_TEMP/hermes-desktop-codeql"
           xcrun swiftc -disallow-use-new-driver -target arm64-apple-macosx14.0 -O \
             -module-cache-path "$RUNNER_TEMP/codeql-swift-module-cache" \
             scripts/icon.swift -o "$RUNNER_TEMP/icon-codeql"
