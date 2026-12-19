@@ -6,7 +6,7 @@ import WebKit
     let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1100, height: 720),
                           styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
     private(set) var web: WKWebView?
-    private let persistent: Bool
+    private let config: WKWebViewConfiguration
     private let content = NSView()
     private let status = NSTextField(labelWithString: "Служба остановлена")
     private let message = NSTextField(wrappingLabelWithString: "")
@@ -16,9 +16,9 @@ import WebKit
     private let indicator = NSImageView()
     private var starting = false
 
-    init(service: Service, persistent: Bool) {
+    init(service: Service, configuration: WKWebViewConfiguration) {
         self.service = service
-        self.persistent = persistent
+        self.config = configuration
     }
 
     func applicationDidFinishLaunching(_ note: Notification) {
@@ -107,6 +107,7 @@ import WebKit
     }
 
     private func idle(_ detail: String) {
+        config.userContentController.removeScriptMessageHandler(forName: DesktopIdentity.name, contentWorld: .page)
         web?.stopLoading()
         web?.navigationDelegate = nil
         web?.removeFromSuperview()
@@ -192,11 +193,10 @@ import WebKit
         do {
             let url = try await service.start(profile: profile, port: port)
             guard service.address == url else { throw DesktopError.service }
-            let config = WKWebViewConfiguration()
-            // Для подписи в интерфейсе, не для принятия решений о доверии.
-            config.applicationNameForUserAgent = "HermesAnalyticsDesktop/1"
-            if !persistent { config.websiteDataStore = .nonPersistent() }
+            let identity = try DesktopIdentity(service: service, origin: url)
+            config.userContentController.addScriptMessageHandler(identity, contentWorld: .page, name: DesktopIdentity.name)
             let page = WKWebView(frame: content.bounds, configuration: config)
+            identity.web = page
             page.autoresizingMask = [.width, .height]
             page.navigationDelegate = self
             web = page
@@ -218,7 +218,7 @@ import WebKit
         service.stop()
     }
 
-    // У веб-страницы нет моста к файловой системе или управлению процессом.
+    // У страницы есть только протокол входа. Она не выбирает файлы и не управляет службой.
     func webView(_ view: WKWebView, decidePolicyFor action: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         guard view === web, let port = service.address?.port, let url = action.request.url else {

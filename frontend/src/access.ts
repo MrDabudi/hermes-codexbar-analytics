@@ -21,8 +21,14 @@ function stored(
       db.close();
       const get = store.get("browser");
       get.onsuccess = () => {
-        if (candidate === null) store.delete("browser");
-        else if (candidate && !get.result) store.add(candidate, "browser");
+        try {
+          if (candidate === null) store.delete("browser");
+          else if (candidate && !get.result) store.add(candidate, "browser");
+        } catch (error) {
+          // WebKit can reject cloning a CryptoKey before it starts a write.
+          tx.abort();
+          reject(error);
+        }
       };
       tx.onabort = () => reject(tx.error);
       tx.oncomplete = () => resolve(get.result ?? candidate ?? undefined);
@@ -45,7 +51,9 @@ async function request<T>(
     credentials: "omit",
     mode: "same-origin",
     redirect: "error",
-    referrerPolicy: "no-referrer",
+    // WebKit suppresses the POST Origin with no-referrer. Only send the local root.
+    referrer: body ? "/" : "",
+    referrerPolicy: body ? "same-origin" : "no-referrer",
     signal: AbortSignal.timeout(path === base + "finish" ? 120000 : 30000),
     headers: {
       ...(body ? { "Content-Type": "application/json" } : {}),
@@ -57,13 +65,38 @@ async function request<T>(
   return response.json();
 }
 type Session = { deviceId: string; token: string; expiresIn: number };
+type Purpose = "login" | "enroll";
+type Challenge = { id: string; challenge: string; phrase: string };
+interface MacIdentity {
+  postMessage(action: Purpose): Promise<{ publicKey: string; temporary: boolean } | null>;
+  postMessage(proof: Challenge & { purpose: Purpose }): Promise<string>;
+  postMessage(action: "forget"): Promise<null>;
+}
+
+// Обычные браузеры по-прежнему используют WebCrypto. User-Agent не даёт прав.
+function nativeIdentity() {
+  const host = globalThis as typeof globalThis & {
+    webkit?: { messageHandlers?: { hermesIdentity?: MacIdentity } };
+  };
+  return host.webkit?.messageHandlers?.hermesIdentity;
+}
+
 export class Access {
   private session?: Session;
+  private readonly mac = nativeIdentity();
+  private temporaryMac = false;
+  private windowKeys?: CryptoKeyPair;
   private deadline = 0;
   private epoch = 0;
   constructor(private lock: () => void) {}
+  get desktop() {
+    return !!this.mac;
+  }
   get device() {
     return this.session?.deviceId;
+  }
+  get temporary() {
+    return this.temporaryMac || !!this.windowKeys;
   }
   async login() {
     return this.authenticate("login");
@@ -71,39 +104,60 @@ export class Access {
   async enroll(show: (phrase: string) => void) {
     return this.authenticate("enroll", show);
   }
-  private async authenticate(
-    purpose: "login" | "enroll",
-    show?: (s: string) => void,
-  ) {
+  private async identity(purpose: Purpose) {
+    const mac = this.mac;
+    if (mac) {
+      const key = await mac.postMessage(purpose);
+      if (!key) return;
+      this.temporaryMac = key.temporary;
+      return {
+        publicKey: key.publicKey,
+        sign: (proof: Challenge) => mac.postMessage({ purpose, ...proof }),
+      };
+    }
+    let keys = this.windowKeys ?? (await stored());
+    if (!keys && purpose === "enroll") {
+      const candidate = await crypto.subtle.generateKey(algorithm, false, [
+        "sign", "verify",
+      ]);
+      try {
+        keys = await stored(candidate);
+      } catch (error) {
+        if (!(error instanceof DOMException) || error.name !== "DataCloneError")
+          throw error;
+        // Keep the non-exportable key in this window. The same signature and owner
+        // confirmation are still required; never serialize private key material.
+        this.windowKeys = candidate;
+        keys = candidate;
+      }
+    }
+    if (!keys) return;
+    const { publicKey, privateKey } = keys;
+    return {
+      publicKey: encode(await crypto.subtle.exportKey("raw", publicKey)),
+      async sign({ challenge }: Challenge) {
+        const bytes = Uint8Array.from(
+          atob(challenge.replaceAll("-", "+").replaceAll("_", "/")),
+          (c) => c.charCodeAt(0),
+        );
+        return encode(await crypto.subtle.sign(
+          { name: "ECDSA", hash: "SHA-256" }, privateKey, bytes,
+        ));
+      },
+    };
+  }
+  private async authenticate(purpose: Purpose, show?: (s: string) => void) {
     const start = this.epoch;
-    let keys = await stored();
-    if (!keys && purpose === "enroll")
-      keys = await stored(
-        await crypto.subtle.generateKey(algorithm, false, ["sign", "verify"]),
-      );
-    if (!keys) return false;
-    const publicKey = encode(
-      await crypto.subtle.exportKey("raw", keys.publicKey),
+    const key = await this.identity(purpose);
+    if (!key) return false;
+    const { id, challenge, phrase } = await request<Challenge>(
+      base + "challenge", { publicKey: key.publicKey, purpose },
     );
-    const { id, challenge, phrase } = await request<{
-      id: string;
-      challenge: string;
-      phrase: string;
-    }>(base + "challenge", { publicKey, purpose });
     if (!id || !/^[-_a-zA-Z0-9]+$/.test(challenge) || (show && !phrase))
       throw new Error("challenge");
     show?.(phrase);
-    const bytes = Uint8Array.from(
-      atob(challenge.replaceAll("-", "+").replaceAll("_", "/")),
-      (c) => c.charCodeAt(0),
-    );
-    const signature = encode(
-      await crypto.subtle.sign(
-        { name: "ECDSA", hash: "SHA-256" },
-        keys.privateKey,
-        bytes,
-      ),
-    );
+    const signature = await key.sign({ id, challenge, phrase });
+    if (start !== this.epoch) throw new Error("locked");
     const session = await request<Session>(base + "finish", { id, signature });
     if (
       !session.token ||
@@ -190,7 +244,11 @@ export class Access {
       // Ответ мог пропасть после записи: при самоотзыве локальный доступ закрывается в любом случае.
       if (self) {
         this.clear();
-        await stored(null);
+        if (this.mac) {
+          this.temporaryMac = false;
+          await this.mac.postMessage("forget");
+        } else if (this.windowKeys) this.windowKeys = undefined;
+        else await stored(null);
       }
     }
   }
