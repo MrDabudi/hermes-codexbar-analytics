@@ -144,7 +144,7 @@ Force-push и удаление запрещены. Список обхода п�
 
 ```bash
 python3 -IB -m unittest discover -s .github/tests -v
-python3 -IB -m unittest discover -s tests -p test_distribution.py -v
+python3 -IB -m unittest discover -s tests -p 'test_*.py' -v
 actionlint
 for f in .github/scripts/*.sh scripts/*.sh docker/*.sh; do bash -n "$f" || exit 1; done
 git diff --check
