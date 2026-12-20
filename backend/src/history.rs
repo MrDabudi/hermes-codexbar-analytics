@@ -370,9 +370,17 @@ fn history_record(raw: &str, metadata: bool) -> Result<Object> {
     Ok(fields)
 }
 
+// Для отчёта и переноса время обязательно. При синхронизации старые метаданные
+// только сравниваются: доступный источник может восстановить пропущенный start.
+fn session_meta(raw: &str) -> Result<Object> {
+    let fields = history_record(raw, true)?;
+    collector::timestamp(fields.get("start").context("missing session start")?)?;
+    Ok(fields)
+}
+
 fn measurement(key: &str, value: &Value) -> bool {
     match key {
-        "time" => value.as_f64().is_some_and(f64::is_finite),
+        "time" => collector::timestamp(value).is_ok(),
         "timing" => value.is_string(),
         "actual" | "estimate" => {
             value.is_null()
@@ -537,7 +545,7 @@ impl Store {
         while let Some(row) = rows.next()? {
             let src: String = row.get(0)?;
             let sid: String = row.get(1)?;
-            let meta = history_record(row.get_ref(3)?.as_str()?, true)?;
+            let meta = session_meta(row.get_ref(3)?.as_str()?)?;
             let mut base = history_record(row.get_ref(5)?.as_str()?, false)?;
             base.extend(meta);
             base.insert("profile".into(), row.get::<_, String>(2)?.into());
@@ -772,7 +780,7 @@ pub(crate) fn normalize_copy(db: &mut Connection) -> Result<()> {
         .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for (id, raw) in sessions {
-        let mut meta = Value::Object(history_record(&raw, true)?);
+        let mut meta = Value::Object(session_meta(&raw)?);
         for key in ["source", "project", "reason"] {
             if let Some(value) = meta[key].as_str() {
                 meta[key] = json!(collector::label(value));

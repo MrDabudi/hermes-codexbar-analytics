@@ -1,5 +1,6 @@
 use hermes_analytics::history::Store;
 use hermes_analytics::migration;
+use hermes_analytics::report::{Snapshot, build};
 use rusqlite::Connection;
 use serde_json::json;
 use std::{fs, os::unix::fs::PermissionsExt};
@@ -34,7 +35,9 @@ fn migration_rejects_malformed_rate_before_creating_destination() -> anyhow::Res
 fn migration_never_activates_an_unreadable_history() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     for (index, invalid) in [
-        "UPDATE sessions SET meta='{\"model\":\"not metadata\"}'",
+        "UPDATE sessions SET meta='{\"start\":100,\"model\":\"not metadata\"}'",
+        "UPDATE sessions SET meta='{\"source\":\"cli\"}'",
+        "UPDATE sessions SET meta='{\"start\":-1}'",
         "UPDATE series SET snapshot='{\"route\":42}'",
         "UPDATE series SET pieces='[{\"sid\":\"not a measurement\"}]'",
         "UPDATE series SET pieces='[] null'",
@@ -49,7 +52,7 @@ fn migration_never_activates_an_unreadable_history() -> anyhow::Result<()> {
         let db = Connection::open(&file)?;
         db.execute_batch(
             "INSERT INTO sources(src,profile) VALUES('hash','a');
-             INSERT INTO sessions VALUES('hash','test','{}');
+             INSERT INTO sessions VALUES('hash','test','{\"start\":100}');
              INSERT INTO series VALUES('hash','test','key','{}','[]');",
         )?;
         assert_eq!(db.execute(invalid, [])?, 1);
@@ -64,6 +67,43 @@ fn migration_never_activates_an_unreadable_history() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[test]
+fn missing_start_requires_a_valid_source_before_copy() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let src = dir.path().join("v1");
+    let dest = dir.path().join("v2");
+    let roots = [dir.path().to_owned()];
+    Connection::open(dir.path().join("state.db"))?.execute_batch(
+        "CREATE TABLE sessions(id,started_at,input_tokens,output_tokens);
+         INSERT INTO sessions VALUES('test',100.25,7,0);",
+    )?;
+    let mut store = Store::open(&src)?;
+    store.sync(&roots, &[], true)?;
+    let original = store.rows()?;
+    assert_eq!(original[0]["start"], 100.25);
+    let file = src.join("history.sqlite");
+    Connection::open(&file)?.execute("UPDATE sessions SET meta=json_remove(meta,'$.start')", [])?;
+    let before = fs::read(&file)?;
+    let error = migration::copy(&src, &dest).unwrap_err();
+    assert_eq!(error.to_string(), "missing session start");
+    assert!(!dest.join(".analytics-v2").exists());
+    assert!(dest.join(".importing").is_file());
+    assert_eq!(fs::read(&file)?, before);
+
+    // У наблюдения есть своё время, но подменять им начало сессии нельзя.
+    store.sync(&[dir.path().join("absent")], &[], true)?;
+    assert!(store.rows().is_err());
+    for _ in 0..2 {
+        store.sync(&roots, &[], true)?;
+        assert_eq!(store.rows()?, original);
+    }
+    drop(store);
+    let recovered = dir.path().join("recovered");
+    migration::copy(&src, &recovered)?;
+    assert_eq!(Store::open(&recovered)?.rows()?, original);
+    Ok(())
+}
+
 fn check_normalized_size(sql: &str, label: &str, filler: &str) -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let src = dir.path().join("v1");
@@ -75,6 +115,9 @@ fn check_normalized_size(sql: &str, label: &str, filler: &str) -> anyhow::Result
     let file = src.join("history.sqlite");
     // После замены короткого пути на метку итоговый JSON занимает 64 КиБ или на байт больше.
     let mut record = json!({(label): "? · 0123456789", (filler): ""});
+    if label == "source" {
+        record["start"] = json!(100);
+    }
     let padding = 64 * 1024 - record.to_string().len();
     record[label] = json!("/a");
     for extra in [0, 1] {
@@ -90,11 +133,22 @@ fn check_normalized_size(sql: &str, label: &str, filler: &str) -> anyhow::Result
         if extra == 0 {
             result?;
             assert!(dest.join(".analytics-v2").is_file());
-            let rows = Store::open(&dest)?.rows()?;
+            let mut store = Store::open(&dest)?;
+            store.sync(&[dir.path().join("absent")], &[], true)?;
+            let rows = store.rows()?;
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0]["total"], 7);
             assert_eq!(rows[0][filler].as_str().unwrap().len(), padding);
             assert_ne!(rows[0][label], "/a");
+            let snapshot = Snapshot {
+                config: json!({"timezone":"UTC","period":"all"}),
+                rows,
+                sources: store.sources()?,
+                ..Default::default()
+            };
+            let overview = build(&snapshot, "overview", &Default::default(), 200.)?;
+            assert_eq!(overview["quality"]["sources"], "stale");
+            assert_eq!(overview["summary"]["total"], 7);
         } else {
             assert_eq!(result.unwrap_err().to_string(), "history record size");
             assert!(!dest.join(".analytics-v2").exists());
@@ -121,7 +175,7 @@ fn wal_backup_is_private_idempotent_and_does_not_transfer_trust() {
     let dest = dir.path().join("v2");
     drop(Store::open(&src).unwrap());
     let db = Connection::open(src.join("history.sqlite")).unwrap();
-    db.execute_batch("PRAGMA journal_mode=WAL;INSERT INTO audit VALUES(1,'sync','ok',0);INSERT INTO sources(src,profile) VALUES('hash','a');INSERT INTO sessions VALUES('hash','test','{}');INSERT INTO series VALUES('hash','test','key','{}','[]');").unwrap();
+    db.execute_batch("PRAGMA journal_mode=WAL;INSERT INTO audit VALUES(1,'sync','ok',0);INSERT INTO sources(src,profile) VALUES('hash','a');INSERT INTO sessions VALUES('hash','test','{\"start\":100}');INSERT INTO series VALUES('hash','test','key','{}','[]');").unwrap();
     let cfg = json!({"language":"ru","timezone":"UTC","period":"7d","interval":45,"catalog_days":0,"prices":[{"provider":"vendor","model":"next","start":"2024-01-01","rates":["1","2",null,null]}],"subscriptions":[{"name":"cycle","provider":"vendor","mode":"subscription","start":"2026-01-01","next":"2026-02-01","fee":"42"}],"projects":[],"roots":[]});
     let rates = json!([{"provider":"vendor","model":"new","rates":["2","3",null,null],"start":"2026-01-01","status":"catalog"}]);
     for (name, data) in [
