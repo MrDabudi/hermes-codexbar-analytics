@@ -177,6 +177,65 @@ fn missing_coverage_markers_do_not_imply_exact_data() -> anyhow::Result<()> {
 }
 
 #[test]
+fn incomplete_session_labels_do_not_invent_activity() -> anyhow::Result<()> {
+    for (edit, offline) in [
+        ("json_remove(meta,'$.project')", (0, 1, "partial")),
+        ("json_remove(meta,'$.source')", (1, 0, "exact")),
+        ("json_set(meta,'$.project','')", (0, 1, "partial")),
+        ("json_set(meta,'$.source','')", (1, 0, "exact")),
+        ("json_set(meta,'$.project','?')", (0, 1, "partial")),
+        ("json_set(meta,'$.via','  ')", (1, 1, "partial")),
+        (
+            "json_set(meta,'$.project','  ','$.source','  ')",
+            (0, 0, "partial"),
+        ),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let db = two_days(dir.path())?;
+        db.execute_batch(
+            "ALTER TABLE sessions ADD COLUMN project_id DEFAULT 'demo';
+             ALTER TABLE sessions ADD COLUMN source DEFAULT 'desktop';",
+        )?;
+        let src = dir.path().join("v1");
+        let dest = dir.path().join("v2");
+        let root = dir.path().to_owned();
+        Store::open(&src)?.sync(std::slice::from_ref(&root), &[], true)?;
+        let file = src.join("history.sqlite");
+        Connection::open(&file)?.execute(&format!("UPDATE sessions SET meta={edit}"), [])?;
+        let before = fs::read(&file)?;
+        migration::copy(&src, &dest)?;
+        for (path, (projects, sessions, quality)) in [
+            (root.join("absent"), offline),
+            (root.clone(), (1, 1, "exact")),
+            (root, (1, 1, "exact")),
+        ] {
+            let mut store = Store::open(&dest)?;
+            store.sync(&[path], &[], true)?;
+            let data = Snapshot {
+                config: json!({"timezone":"UTC","period":"all"}),
+                rows: store.rows()?,
+                sources: store.sources()?,
+                ..Default::default()
+            };
+            let report = build(&data, "overview", &Default::default(), 90000.)?;
+            let s = &report["summary"];
+            assert_eq!(s["projects"], projects, "{edit}");
+            assert_eq!(s["projects_daily"], f64::from(projects));
+            assert_eq!(s["projects_active"], json!((projects > 0).then_some(1.0)));
+            assert_eq!(report["quality"]["project"], quality);
+            assert_eq!(s["sessions"], sessions, "{edit}");
+            assert_eq!(s["created"], sessions);
+            assert_eq!(s["total"], 12);
+            assert_eq!(s["actual"], "0.18");
+            assert_eq!(report["daily"][0]["total"], 7);
+            assert_eq!(report["daily"][1]["total"], 5);
+        }
+        assert_eq!(fs::read(file)?, before);
+    }
+    Ok(())
+}
+
+#[test]
 fn migration_reconciles_each_series_before_activation() -> anyhow::Result<()> {
     for sql in [
         "UPDATE series SET pieces='[]'",

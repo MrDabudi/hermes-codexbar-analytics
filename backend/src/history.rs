@@ -652,11 +652,13 @@ impl Store {
             // Отсутствие признака полноты в прежней версии не подтверждает точность.
             // Эти значения действуют только в отчёте, пока доступный профиль не обновит meta.
             base.entry("legacy").or_insert(Value::Bool(true));
-            if base
-                .get("via")
-                .and_then(Value::as_str)
-                .is_none_or(str::is_empty)
-            {
+            let blank = |s: &str| s.trim().is_empty();
+            for key in ["source", "project"] {
+                if base.get(key).and_then(Value::as_str).is_none_or(blank) {
+                    base.insert(key.into(), "?".into());
+                }
+            }
+            if base["project"] == "?" || base.get("via").and_then(Value::as_str).is_none_or(blank) {
                 base.insert("via".into(), "unknown".into());
             }
             base.insert("profile".into(), row.get::<_, String>(2)?.into());
