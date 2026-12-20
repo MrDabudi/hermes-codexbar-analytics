@@ -19,7 +19,7 @@ jobs:
   route:
     name: Маршрут и политика
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 5
+    timeout-minutes: ${{ github.base_ref == 'main' && 15 || 5 }}
     permissions:
       contents: read
       actions: read
@@ -48,7 +48,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: python3 -IB .github/scripts/integration.py
+        run: python3 -IB .github/scripts/integration.py --wait
       - name: Проверить политику и синтаксис workflows
         env:
           TMPDIR: ${{ runner.temp }}
