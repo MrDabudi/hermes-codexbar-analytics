@@ -72,9 +72,15 @@ fn invalid_history_cannot_override_report_fields_or_return_a_prefix() -> Result<
         "UPDATE sessions SET meta=json_set(meta,'$.start',4102444800)",
         "UPDATE sessions SET meta=json_set(meta,'$.model','other')",
         "UPDATE series SET snapshot=json_set(snapshot,'$.route',42)",
+        "UPDATE series SET snapshot=json_remove(snapshot,'$.total')",
+        "UPDATE series SET snapshot=json_remove(snapshot,'$.first')",
+        "UPDATE series SET snapshot=json_remove(snapshot,'$.estimate')",
         "UPDATE series SET pieces=json_set(pieces,'$[0].sid','other')",
         "UPDATE series SET pieces=json_set(pieces,'$[0].time',1e100)",
         "UPDATE series SET pieces=json_set(pieces,'$[0].total',json('false'))",
+        "UPDATE series SET pieces='[]'",
+        "UPDATE series SET pieces=json_set(pieces,'$[0].calls',99)",
+        "UPDATE series SET pieces=json_set(pieces,'$[0].total',0)",
         "UPDATE series SET pieces=pieces || ' true'",
         "UPDATE sessions SET meta=meta || printf('%65536s','')",
         "UPDATE series SET snapshot=snapshot || printf('%65536s','')",
@@ -505,8 +511,45 @@ fn observation_array_is_not_limited_like_a_fixed_record() -> Result<()> {
     let piece = &first[1..first.len() - 1];
     let many = format!("[{}]", vec![piece; 512].join(","));
     assert!(many.len() > 65536);
-    cache.execute("UPDATE series SET pieces=?", [many])?;
+    cache.execute(
+        "UPDATE series SET pieces=?,snapshot=json_set(snapshot,
+         '$.uncached',6*512,'$.output',9*512,'$.total',15*512)",
+        [many],
+    )?;
     assert_eq!(store.rows()?.len(), 512);
+    assert_eq!(total(&store)?, 15 * 512);
+    let copy = tmp.path().join("copy");
+    hermes_analytics::migration::copy(&state, &copy)?;
+    assert_eq!(Store::open(&copy)?.rows()?, store.rows()?);
+    Ok(())
+}
+
+#[test]
+fn inconsistent_parts_cannot_be_reused_or_extended() -> Result<()> {
+    let dir = tempdir()?;
+    let roots = [dir.path().to_owned()];
+    let db = Connection::open(dir.path().join("state.db"))?;
+    db.execute_batch(
+        "CREATE TABLE sessions(id,started_at,input_tokens,output_tokens);
+         INSERT INTO sessions VALUES('test',100,7,0);",
+    )?;
+    let state = dir.path().join("store");
+    let mut store = Store::open(&state)?;
+    store.sync(&roots, &[], true)?;
+    let history = Connection::open(state.join("history.sqlite"))?;
+    history.execute("UPDATE series SET pieces='[]'", [])?;
+    for n in [7, 10, 5] {
+        db.execute("UPDATE sessions SET input_tokens=?", [n])?;
+        store.sync(&roots, &[], true)?;
+        assert_eq!(store.sources()?[0]["error"], "ValueError");
+        assert!(store.rows().is_err());
+        let stored: (i64, String) = history.query_row(
+            "SELECT json_extract(snapshot,'$.total'),pieces FROM series",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(stored, (7, "[]".to_owned()));
+    }
     Ok(())
 }
 
