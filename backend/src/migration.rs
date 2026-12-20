@@ -1,5 +1,5 @@
 //! Только явный импорт из базы аналитики 0.3.0 в новый, не занятый каталог.
-use crate::settings;
+use crate::{history, settings};
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
@@ -24,10 +24,10 @@ pub fn copy(from: &Path, to: &Path) -> Result<()> {
         "schema"
     );
     for sql in [
-        "SELECT src,profile,synced FROM sources",
+        history::SOURCES,
         "SELECT src,sid,meta FROM sessions",
-        "SELECT series,snapshot,pieces FROM series",
-        "SELECT action,status FROM audit",
+        "SELECT src,sid,series,snapshot,pieces FROM series",
+        history::AUDIT,
     ] {
         source.prepare(sql)?;
     }
@@ -58,7 +58,7 @@ pub fn copy(from: &Path, to: &Path) -> Result<()> {
         target,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
-    crate::history::normalize_copy(&mut backup)?;
+    history::normalize_copy(&mut backup)?;
     ensure!(
         backup.query_row("pragma integrity_check", [], |r| r.get::<_, String>(0))? == "ok",
         "integrity"
