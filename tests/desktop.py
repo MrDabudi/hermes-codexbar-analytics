@@ -2,6 +2,7 @@
 
 import argparse
 import pathlib
+import shutil
 import socket
 import sqlite3
 import subprocess
@@ -36,15 +37,55 @@ def service_checks(helpers, resources, *, window=False, snapshot=None):
             free.bind(("127.0.0.1", 0))
             port = free.getsockname()[1]
         test = home / "desktop-checks"
-        checks = ["desktop/Window.swift", "tests/WindowChecks.swift"] if window else ["tests/ServiceChecks.swift"]
+        if window:
+            # Only the isolated test server sees this stand-in for the macOS prompt.
+            sandbox = home / "helpers"
+            sandbox.mkdir(mode=0o700)
+            shutil.copy2(helpers / "hermes-analytics", sandbox / "hermes-analytics")
+            prompt = sandbox / "confirm-owner"
+            prompt.write_text('''#!/bin/sh
+set -eu
+test "$#" = 1
+case "$1" in ????-????-????) ;; *) exit 2 ;; esac
+printf 'confirm\\n' >> "${0%/*}/calls"
+if [ -f "${0%/*}/decline" ]; then
+  mv "${0%/*}/decline" "${0%/*}/declined"
+  exit 1
+fi
+sleep 1
+''')
+            prompt.chmod(0o700)
+            helpers = sandbox
+        checks = ["desktop/Identity.swift", "desktop/Window.swift", "tests/WindowChecks.swift"] if window else ["tests/ServiceChecks.swift"]
         subprocess.run([
             "xcrun", "swiftc", "-warnings-as-errors", "-target", "arm64-apple-macosx14.0",
             "-module-cache-path", str(home / "swift"), "desktop/Policy.swift", "desktop/Service.swift",
             *checks, "-o", test,
         ], cwd=ROOT, env=env, timeout=150, check=True)
         extra = [snapshot.resolve()] if snapshot and window else []
-        subprocess.run([test, home, helpers, resources, str(port), str(occupied.getsockname()[1]), *extra],
-                       cwd=home, env=env, timeout=60, check=True)
+        command = [test, home, helpers, resources, str(port), str(occupied.getsockname()[1])]
+        if window:
+            reference = home / "Library/Application Support/Hermes Analytics v2" / f"desktop-{port}.sealed"
+            for phase, count in [("first", 1), ("reopen", 1), ("retry", 3)]:
+                if phase == "retry":
+                    (helpers / "decline").touch(exist_ok=False)
+                subprocess.run([*command, phase, *(extra if phase == "first" else [])],
+                               cwd=home, env=env, timeout=60, check=True)
+                assert (helpers / "calls").read_text().splitlines() == ["confirm"] * count, phase
+                if phase == "first" and reference.exists():
+                    assert not reference.is_symlink() and reference.stat().st_mode & 0o777 == 0o600
+                    assert reference.stat().st_nlink == 1
+                    # Отдельная проверка: ссылка даже на правильный файл не даёт вход.
+                    backup = reference.rename(home / "synthetic-reference")
+                    reference.symlink_to(backup)
+                    subprocess.run([*command, "unsafe"], cwd=home, env=env, timeout=60, check=True)
+                    assert reference.is_symlink() and (helpers / "calls").read_text().splitlines() == ["confirm"]
+                    reference.unlink()
+                    backup.rename(reference)
+                if phase == "reopen":
+                    assert not reference.exists() and not reference.is_symlink()
+        else:
+            subprocess.run(command, cwd=home, env=env, timeout=60, check=True)
         assert source.read_bytes() == before
         assert not (home / "Library/LaunchAgents").exists()
         occupied.setblocking(False)

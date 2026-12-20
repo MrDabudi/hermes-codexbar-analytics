@@ -5,7 +5,7 @@ mod collector;
 use anyhow::Context;
 use anyhow::{Result, ensure};
 use collector::{Batch, digest};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, Row, types::ValueRef};
 use rusqlite::{OptionalExtension, params};
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
@@ -63,14 +63,24 @@ fn discover(roots: &[PathBuf]) -> BTreeMap<String, (String, PathBuf)> {
     let mut seen = HashSet::new();
     let mut found = BTreeMap::new();
     for root in roots {
-        let root = if let Ok(relative) = root.strip_prefix("~")
-            && let Some(home) = std::env::var_os("HOME")
-        {
-            PathBuf::from(home).join(relative)
+        let root = if let Ok(relative) = root.strip_prefix("~") {
+            let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+                continue;
+            };
+            if !home.is_absolute() {
+                continue;
+            }
+            home.join(relative)
         } else {
             root.clone()
         };
-        let mut profiles: Vec<_> = fs::read_dir(root.join("profiles"))
+        let Ok(root) = root.canonicalize() else {
+            continue;
+        };
+        // Explicit roots may be aliases. Automatic discovery must stay inside each root.
+        let within = |path: PathBuf| path.canonicalize().ok().filter(|p| p.starts_with(&root));
+        let mut profiles: Vec<_> = within(root.join("profiles"))
+            .and_then(|path| fs::read_dir(path).ok())
             .into_iter()
             .flatten()
             .flatten()
@@ -78,7 +88,10 @@ fn discover(roots: &[PathBuf]) -> BTreeMap<String, (String, PathBuf)> {
             .collect();
         profiles.sort();
         for dir in std::iter::once(&root).chain(&profiles) {
-            let Ok(path) = dir.join("state.db").canonicalize() else {
+            let Some(profile_dir) = within(dir.clone()) else {
+                continue;
+            };
+            let Some(path) = within(profile_dir.join("state.db")) else {
                 continue;
             };
             let Ok(stat) = path.metadata() else { continue };
@@ -301,26 +314,207 @@ fn delta(old: &Value, new: &Value) -> Result<Option<Value>> {
     };
     Ok(Some(part))
 }
-fn update(before: Option<(String, String)>, snapshot: &Value) -> Result<Option<Value>> {
-    let Some((raw, pieces)) = before else {
+fn update(before: Option<(Value, String)>, snapshot: &Value) -> Result<Option<Value>> {
+    let Some((old, pieces)) = before else {
         return Ok(Some(initial(snapshot)));
     };
-    let old: Value = serde_json::from_str(&raw)?;
-    if equivalent(&old, snapshot) {
+    let unchanged = equivalent(&old, snapshot);
+    let change = if unchanged {
+        None
+    } else {
+        delta(&old, snapshot)?
+    };
+    // Проверяем и неизменённый снимок, но собираем массив только для дополнения.
+    let mut checked = Vec::new();
+    observations(&pieces, old.as_object().context("snapshot")?, |entry| {
+        if change.is_some() {
+            checked.push(Value::Object(entry));
+        }
+    })?;
+    if unchanged {
         return Ok(None);
     }
-    if let Some(part) = delta(&old, snapshot)? {
-        let mut pieces: Vec<Value> = serde_json::from_str(&pieces)?;
+    if let Some(part) = change {
         if !part.is_null() {
-            pieces.push(part);
+            checked.push(part);
         }
-        Ok(Some(Value::Array(pieces)))
+        Ok(Some(Value::Array(checked)))
     } else {
         let mut pieces = initial(snapshot);
         pieces[0]["timing"] = "corrected".into();
         Ok(Some(pieces))
     }
 }
+// Metadata and snapshots have fixed fields. Only the array of observations grows over time.
+const RECORD_LIMIT: usize = 64 * 1024;
+const LABELS: [&str; 6] = ["provider", "route", "mode", "model", "task", "origin"];
+type Object = serde_json::Map<String, Value>;
+
+fn encode_record(record: &Value) -> Result<String> {
+    let raw = record.to_string();
+    ensure!(raw.len() <= RECORD_LIMIT, "history record size");
+    Ok(raw)
+}
+
+fn history_record(raw: &str, metadata: bool) -> Result<Object> {
+    ensure!(raw.len() <= RECORD_LIMIT, "history record size");
+    let fields: Object = serde_json::from_str(raw)?;
+    for (key, value) in &fields {
+        let valid = if metadata {
+            match key.as_str() {
+                "source" | "project" | "via" => value.is_string(),
+                "parent" | "reason" => value.is_null() || value.is_string(),
+                "start" | "kind" => value.is_number(),
+                "end" | "tools" => value.is_null() || value.is_number(),
+                "legacy" => value.is_boolean(),
+                _ => false,
+            }
+        } else {
+            match key.as_str() {
+                label if LABELS.contains(&label) => value.as_str().is_some_and(|s| !s.is_empty()),
+                "first" => value.is_null() || collector::timestamp(value).is_ok(),
+                _ => measurement(key, value),
+            }
+        };
+        ensure!(valid, "invalid history field");
+    }
+    if !metadata {
+        // Отсутствующее поле не равно явному null: иначе delta сочтёт повторный импорт сбросом.
+        ensure!(
+            LABELS
+                .into_iter()
+                .chain(["first", "time", "timing"])
+                .chain(VECTOR)
+                .all(|key| fields.contains_key(key)),
+            "incomplete history snapshot"
+        );
+    }
+    Ok(fields)
+}
+
+fn route_suffix(snapshot: &Value) -> Result<&str> {
+    let (provider, suffix) = snapshot["route"]
+        .as_str()
+        .and_then(|route| route.rsplit_once(':'))
+        .context("invalid history route")?;
+    ensure!(
+        snapshot["provider"] == provider
+            && suffix.len() == 10
+            && suffix
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        "invalid history route"
+    );
+    Ok(suffix)
+}
+
+fn saved_snapshot(raw: &str, key: &str) -> Result<Value> {
+    let snapshot = Value::Object(history_record(raw, false)?);
+    route_suffix(&snapshot)?;
+    // Сверяем старый ключ до обезличивания: пересчёт не должен скрыть подмену маршрута.
+    ensure!(series_id(&snapshot)? == key, "inconsistent history key");
+    Ok(snapshot)
+}
+
+// Для отчёта и переноса время обязательно. При синхронизации старые метаданные
+// только сравниваются: доступный источник может восстановить пропущенный start.
+fn session_meta(raw: &str) -> Result<Object> {
+    let fields = history_record(raw, true)?;
+    collector::timestamp(fields.get("start").context("missing session start")?)?;
+    Ok(fields)
+}
+
+fn measurement(key: &str, value: &Value) -> bool {
+    match key {
+        "time" => collector::timestamp(value).is_ok(),
+        "timing" => value.is_string(),
+        "actual" | "estimate" => {
+            value.is_null()
+                || ((value.is_number() || value.is_string())
+                    && decimal(value).is_ok_and(|n| n >= Decimal::ZERO))
+        }
+        _ => VECTOR.contains(&key) && value.as_i64().is_some_and(|n| n >= 0),
+    }
+}
+
+// Сумма известных значений: ни одной цены — None, известная нулевая цена — Some(0).
+type Totals = [Option<Decimal>; VECTOR.len()];
+
+fn accumulate(sums: &mut Totals, fields: &Object) -> Result<()> {
+    let mut tokens = 0i64;
+    for (sum, key) in sums.iter_mut().zip(VECTOR) {
+        let value = &fields[key];
+        if value.is_null() {
+            continue;
+        }
+        let n = if matches!(key, "actual" | "estimate") {
+            decimal(value)?
+        } else {
+            let count = value.as_i64().context("counter")?;
+            if matches!(key, "uncached" | "output" | "read" | "write") {
+                tokens = tokens.checked_add(count).context("counter overflow")?;
+            }
+            Decimal::from(count)
+        };
+        *sum = Some(
+            sum.unwrap_or_default()
+                .checked_add(n)
+                .context("history sum")?,
+        );
+    }
+    ensure!(fields["total"] == tokens, "invalid history total");
+    Ok(())
+}
+
+// Decode one observation at a time, retaining the original JSON numbers and decimal strings.
+struct Observations<F>(F);
+impl<'de, F: FnMut(Object)> serde::de::Visitor<'de> for Observations<F> {
+    type Value = Totals;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("history observations")
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(mut self, mut seq: A) -> Result<Totals, A::Error> {
+        let mut sums = Totals::default();
+        while let Some(part) = seq.next_element::<Object>()? {
+            if part.len() != VECTOR.len() + 2 || !part.iter().all(|(k, v)| measurement(k, v)) {
+                return Err(serde::de::Error::custom("invalid history observation"));
+            }
+            accumulate(&mut sums, &part).map_err(serde::de::Error::custom)?;
+            (self.0)(part);
+        }
+        Ok(sums)
+    }
+}
+
+fn observations(raw: &str, snapshot: &Object, visit: impl FnMut(Object)) -> Result<()> {
+    let mut expected = Totals::default();
+    accumulate(&mut expected, snapshot)?;
+    let mut input = serde_json::Deserializer::from_str(raw);
+    let sums = serde::Deserializer::deserialize_seq(&mut input, Observations(visit))?;
+    input.end()?;
+    ensure!(sums == expected, "history measurements disagree");
+    Ok(())
+}
+
+pub(crate) const SOURCES: &str =
+    "SELECT src,profile,version,synced,reconciled,revision,error FROM sources";
+pub(crate) const AUDIT: &str = "SELECT at,action,status,changes FROM audit";
+
+fn source_row(r: &Row<'_>) -> rusqlite::Result<Value> {
+    Ok(json!({
+        "src":r.get::<_,String>(0)?,"profile":r.get::<_,String>(1)?,"version":r.get::<_,Option<i64>>(2)?,
+        "synced":r.get::<_,Option<f64>>(3)?,"reconciled":r.get::<_,Option<f64>>(4)?,
+        "revision":r.get::<_,Option<i64>>(5)?,"error":r.get::<_,Option<String>>(6)?
+    }))
+}
+
+fn audit_row(r: &Row<'_>) -> rusqlite::Result<Value> {
+    Ok(json!({
+        "at": r.get::<_,f64>(0)?, "action": r.get::<_,String>(1)?,
+        "status": r.get::<_,String>(2)?, "changes": r.get::<_,i64>(3)?
+    }))
+}
+
 impl Store {
     pub fn open(state: &Path) -> Result<Self> {
         fs::DirBuilder::new()
@@ -370,25 +564,14 @@ impl Store {
     pub fn audit(&self) -> Result<Vec<Value>> {
         let mut stmt = self
             .db
-            .prepare("SELECT at,action,status,changes FROM audit ORDER BY at DESC LIMIT 80")?;
-        let rows = stmt.query_map([], |r| {
-            Ok(json!({
-                "at": r.get::<_,f64>(0)?, "action": r.get::<_,String>(1)?,
-                "status": r.get::<_,String>(2)?, "changes": r.get::<_,i64>(3)?
-            }))
-        })?;
+            .prepare(&format!("{AUDIT} ORDER BY at DESC LIMIT 80"))?;
+        let rows = stmt.query_map([], audit_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn sources(&self) -> Result<Vec<Value>> {
-        let mut stmt = self
-            .db
-            .prepare("SELECT src,profile,version,synced,reconciled,revision,error FROM sources")?;
-        let rows=stmt.query_map([],|r|Ok(json!({
-            "src":r.get::<_,String>(0)?,"profile":r.get::<_,String>(1)?,"version":r.get::<_,Option<i64>>(2)?,
-            "synced":r.get::<_,Option<f64>>(3)?,"reconciled":r.get::<_,Option<f64>>(4)?,
-            "revision":r.get::<_,Option<i64>>(5)?,"error":r.get::<_,Option<String>>(6)?
-        })))?;
+        let mut stmt = self.db.prepare(SOURCES)?;
+        let rows = stmt.query_map([], source_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
     pub fn events(&self) -> Result<Vec<Value>> {
@@ -444,20 +627,43 @@ impl Store {
         Ok(events)
     }
     pub fn rows(&self) -> Result<Vec<Value>> {
-        let mut stmt=self.db.prepare("SELECT src,sid,profile,meta,series,snapshot,pieces FROM series JOIN sessions USING(src,sid) JOIN sources USING(src)")?;
-        let mut rows = stmt.query([])?;
         let mut result = Vec::new();
+        Self::visit_rows(&self.db, |base, part| {
+            let mut out = base.clone();
+            out.extend(part);
+            result.push(Value::Object(out));
+        })?;
+        Ok(result)
+    }
+    fn visit_rows(db: &Connection, mut visit: impl FnMut(&Object, Object)) -> Result<()> {
+        let mut stmt = db.prepare(
+            "SELECT src,sid,profile,meta,series,snapshot,pieces FROM series
+             JOIN sessions USING(src,sid) JOIN sources USING(src)",
+        )?;
+        let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
             let src: String = row.get(0)?;
             let sid: String = row.get(1)?;
-            let meta: serde_json::Map<String, Value> =
-                serde_json::from_str(&row.get::<_, String>(3)?)?;
-            let mut base: serde_json::Map<String, Value> =
-                serde_json::from_str(&row.get::<_, String>(5)?)?;
+            let meta = session_meta(row.get_ref(3)?.as_str()?)?;
+            let key: String = row.get(4)?;
+            let mut snapshot = saved_snapshot(row.get_ref(5)?.as_str()?, &key)?;
+            let base = snapshot.as_object_mut().context("snapshot")?;
             base.extend(meta);
+            // Отсутствие признака полноты в прежней версии не подтверждает точность.
+            // Эти значения действуют только в отчёте, пока доступный профиль не обновит meta.
+            base.entry("legacy").or_insert(Value::Bool(true));
+            let blank = |s: &str| s.trim().is_empty();
+            for key in ["source", "project"] {
+                if base.get(key).and_then(Value::as_str).is_none_or(blank) {
+                    base.insert(key.into(), "?".into());
+                }
+            }
+            if base["project"] == "?" || base.get("via").and_then(Value::as_str).is_none_or(blank) {
+                base.insert("via".into(), "unknown".into());
+            }
             base.insert("profile".into(), row.get::<_, String>(2)?.into());
             base.insert("sid".into(), format!("{src}:{sid}").into());
-            base.insert("series".into(), row.get::<_, String>(4)?.into());
+            base.insert("series".into(), key.into());
             if let Some(parent) = base
                 .get("parent")
                 .and_then(Value::as_str)
@@ -465,15 +671,9 @@ impl Store {
             {
                 base.insert("parent".into(), format!("{src}:{parent}").into());
             }
-            let parts: Vec<serde_json::Map<String, Value>> =
-                serde_json::from_str(&row.get::<_, String>(6)?)?;
-            for part in parts {
-                let mut out = base.clone();
-                out.extend(part);
-                result.push(Value::Object(out));
-            }
+            observations(row.get_ref(6)?.as_str()?, base, |part| visit(base, part))?;
         }
-        Ok(result)
+        Ok(())
     }
     pub fn sync(&mut self, roots: &[PathBuf], projects: &[Value], full: bool) -> Result<()> {
         self.roots = roots.to_vec();
@@ -587,28 +787,28 @@ impl Store {
                 .optional()?;
             if current
                 .as_deref()
-                .map(serde_json::from_str::<Value>)
+                .map(|raw| history_record(raw, true).map(Value::Object))
                 .transpose()?
                 .is_none_or(|v| !equivalent(&v, &meta))
             {
-                tx.prepare_cached("INSERT INTO sessions VALUES(?,?,?) ON CONFLICT(src,sid) DO UPDATE SET meta=excluded.meta")?.execute(params![src,sid,meta.to_string()])?;
+                let raw = encode_record(&meta)?;
+                tx.prepare_cached("INSERT INTO sessions VALUES(?,?,?) ON CONFLICT(src,sid) DO UPDATE SET meta=excluded.meta")?.execute(params![src,sid,raw])?;
             }
-            let mut existing = tx
-                .prepare_cached("SELECT series,snapshot,pieces FROM series WHERE src=? AND sid=?")?
-                .query_map(params![src, sid], |r| {
-                    Ok((r.get::<_, String>(0)?, (r.get(1)?, r.get(2)?)))
-                })?
-                .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+            let mut stmt = tx.prepare_cached(
+                "SELECT series,snapshot,pieces FROM series WHERE src=? AND sid=?",
+            )?;
+            let mut saved = stmt.query(params![src, sid])?;
+            let mut existing = HashMap::new();
+            while let Some(row) = saved.next()? {
+                let key: String = row.get(0)?;
+                let old = saved_snapshot(row.get_ref(1)?.as_str()?, &key)?;
+                existing.insert(key, (old, row.get(2)?));
+            }
             for (series, snapshot) in folded(rows)? {
                 if let Some(pieces) = update(existing.remove(&series), &snapshot)? {
+                    let raw = encode_record(&snapshot)?;
                     tx.prepare_cached("INSERT OR REPLACE INTO series VALUES(?,?,?,?,?)")?
-                        .execute(params![
-                            src,
-                            sid,
-                            series,
-                            snapshot.to_string(),
-                            pieces.to_string()
-                        ])?;
+                        .execute(params![src, sid, series, raw, pieces.to_string()])?;
                 }
             }
             for series in existing.keys() {
@@ -637,6 +837,38 @@ impl Store {
         Ok(())
     }
 }
+
+// При запуске читаются все источники и последние 80 событий. При переносе проверяем весь журнал.
+fn check_startup(db: &Connection) -> Result<()> {
+    let mut stmt = db.prepare(SOURCES)?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let source = source_row(row).context("invalid history source")?;
+        for key in ["synced", "reconciled"] {
+            // В JSON бесконечность тоже становится null. Отсутствие проверяем у SQLite.
+            if !matches!(row.get_ref(key)?, ValueRef::Null) {
+                collector::timestamp(&source[key]).context("invalid history source")?;
+            }
+        }
+    }
+    for entry in db.prepare(AUDIT)?.query_map([], audit_row)? {
+        let entry = entry.context("invalid history audit")?;
+        collector::timestamp(&entry["at"]).context("invalid history audit")?;
+    }
+    // INNER JOIN в отчёте скрывает потерянные связи. Источник без сессий допустим.
+    let incomplete = db
+        .prepare(
+            "SELECT 1 FROM sessions s LEFT JOIN sources p USING(src)
+             WHERE p.synced IS NULL OR p.synced <= 0
+                OR NOT EXISTS (SELECT 1 FROM series r WHERE r.src=s.src AND r.sid=s.sid)
+             UNION ALL
+             SELECT 1 FROM series LEFT JOIN sessions s USING(src,sid) WHERE s.sid IS NULL",
+        )?
+        .exists([])?;
+    ensure!(!incomplete, "incomplete history links");
+    Ok(())
+}
+
 /// Нормализация применяется к копии, до открытия её сервером. Временные куски не пересчитываются.
 pub(crate) fn normalize_copy(db: &mut Connection) -> Result<()> {
     db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA secure_delete=ON;")?;
@@ -652,32 +884,16 @@ pub(crate) fn normalize_copy(db: &mut Connection) -> Result<()> {
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for (rowid, old, raw) in rows {
-        let mut s: Value = serde_json::from_str(&raw)?;
-        let provider = s["provider"].as_str().unwrap_or_default().to_owned();
-        for key in ["provider", "model", "mode", "task"] {
-            if let Some(value) = s[key].as_str() {
-                s[key] = json!(collector::label(value));
-            }
+        let mut s = saved_snapshot(&raw, &old)?;
+        let provider = collector::label(s["provider"].as_str().context("provider")?);
+        s["route"] = format!("{provider}:{}", route_suffix(&s)?).into();
+        s["provider"] = provider.into();
+        for key in ["model", "mode", "task"] {
+            s[key] = collector::label(s[key].as_str().context("history label")?).into();
         }
-        if let Some(route) = s["route"].as_str() {
-            let safe = route
-                .strip_prefix(&provider)
-                .and_then(|v| v.strip_prefix(':'))
-                .filter(|suffix| {
-                    suffix.len() == 10 && suffix.bytes().all(|b| b.is_ascii_hexdigit())
-                })
-                .map(|suffix| format!("{}:{suffix}", s["provider"].as_str().unwrap_or("?")))
-                .unwrap_or_else(|| collector::label(route));
-            s["route"] = json!(safe);
-        }
-        let key = if s["model"].is_string() {
-            series_id(&s)?
-        } else {
-            old
-        };
         tx.execute(
             "UPDATE series SET snapshot=?,series=? WHERE rowid=?",
-            params![s.to_string(), key, rowid],
+            params![encode_record(&s)?, series_id(&s)?, rowid],
         )?;
     }
     let sessions = tx
@@ -685,7 +901,7 @@ pub(crate) fn normalize_copy(db: &mut Connection) -> Result<()> {
         .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for (id, raw) in sessions {
-        let mut meta: Value = serde_json::from_str(&raw)?;
+        let mut meta = Value::Object(session_meta(&raw)?);
         for key in ["source", "project", "reason"] {
             if let Some(value) = meta[key].as_str() {
                 meta[key] = json!(collector::label(value));
@@ -693,9 +909,12 @@ pub(crate) fn normalize_copy(db: &mut Connection) -> Result<()> {
         }
         tx.execute(
             "UPDATE sessions SET meta=? WHERE rowid=?",
-            params![meta.to_string(), id],
+            params![encode_record(&meta)?, id],
         )?;
     }
+    // Проверяем конечную копию теми же читателями, не собирая весь отчёт в памяти.
+    check_startup(&tx)?;
+    Store::visit_rows(&tx, |_, _| {})?;
     tx.commit()?;
     db.execute_batch("VACUUM;")?;
     Ok(())

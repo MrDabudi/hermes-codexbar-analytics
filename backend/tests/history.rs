@@ -62,6 +62,47 @@ fn total(st: &Store) -> Result<i64> {
 }
 
 #[test]
+fn invalid_history_cannot_override_report_fields_or_return_a_prefix() -> Result<()> {
+    let tmp = tempdir()?;
+    let root = tmp.path().to_owned();
+    let _writer = source(&root)?;
+    for (index, sql) in [
+        "UPDATE sessions SET meta=json_remove(meta,'$.start')",
+        "UPDATE sessions SET meta=json_set(meta,'$.start',-1)",
+        "UPDATE sessions SET meta=json_set(meta,'$.start',4102444800)",
+        "UPDATE sessions SET meta=json_set(meta,'$.model','other')",
+        "UPDATE series SET snapshot=json_set(snapshot,'$.route',42)",
+        "UPDATE series SET snapshot=json_remove(snapshot,'$.total')",
+        "UPDATE series SET snapshot=json_remove(snapshot,'$.first')",
+        "UPDATE series SET snapshot=json_remove(snapshot,'$.estimate')",
+        "UPDATE series SET pieces=json_set(pieces,'$[0].sid','other')",
+        "UPDATE series SET pieces=json_set(pieces,'$[0].time',1e100)",
+        "UPDATE series SET pieces=json_set(pieces,'$[0].total',json('false'))",
+        "UPDATE series SET pieces='[]'",
+        "UPDATE series SET pieces=json_set(pieces,'$[0].calls',99)",
+        "UPDATE series SET pieces=json_set(pieces,'$[0].total',0)",
+        "UPDATE series SET pieces=pieces || ' true'",
+        "UPDATE sessions SET meta=meta || printf('%65536s','')",
+        "UPDATE series SET snapshot=snapshot || printf('%65536s','')",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let state = root.join(index.to_string());
+        let mut store = Store::open(&state)?;
+        store.sync(std::slice::from_ref(&root), &[], true)?;
+        assert_eq!(store.rows()?.len(), 3);
+        let path = state.join("history.sqlite");
+        let db = Connection::open(&path)?;
+        assert!(db.execute(sql, [])? > 0);
+        let before = fs::read(&path)?;
+        assert!(store.rows().is_err(), "accepted: {sql}");
+        assert_eq!(fs::read(path)?, before);
+    }
+    Ok(())
+}
+
+#[test]
 fn wal_projection_matches_v1_without_private_data() -> Result<()> {
     let tmp = tempdir()?;
     let root = tmp.path().join("source ?#%");
@@ -169,6 +210,52 @@ fn legacy_aggregate_grows_at_observation_time() -> Result<()> {
     assert_eq!(rows[0]["origin"], "aggregate");
     assert_eq!(rows[1]["total"], 97);
     assert!(rows[1]["time"].as_f64().unwrap() >= st.sources()?[0]["synced"].as_f64().unwrap());
+    Ok(())
+}
+
+#[test]
+fn automatic_profiles_stay_under_the_selected_root() -> Result<()> {
+    use std::os::unix::fs::symlink;
+    let tmp = tempdir()?;
+    let root = tmp.path().join("root ?#%");
+    let outside = tmp.path().join("other");
+    let real = root.join("local");
+    fs::create_dir_all(&real)?;
+    fs::create_dir(&outside)?;
+    drop(source(&real)?);
+    drop(source(&outside)?);
+    let alias = tmp.path().join("selected");
+    symlink(&root, &alias)?;
+    let profiles = root.join("profiles");
+    fs::create_dir_all(profiles.join("linked-db"))?;
+    symlink(&real, profiles.join("inside"))?;
+    symlink(&outside, profiles.join("outside"))?;
+    symlink(
+        outside.join("state.db"),
+        profiles.join("linked-db/state.db"),
+    )?;
+    let mut st = Store::open(&tmp.path().join("store"))?;
+    st.sync(std::slice::from_ref(&alias), &[], true)?;
+    assert_eq!(st.sources()?.len(), 1);
+    let first = st.sources()?;
+    assert!(
+        first[0]["profile"]
+            .as_str()
+            .unwrap()
+            .starts_with("inside · ")
+    );
+    fs::rename(&profiles, root.join("old"))?;
+    let external = tmp.path().join("external");
+    fs::create_dir(&external)?;
+    symlink(&outside, external.join("profile"))?;
+    symlink(&real, external.join("back-inside"))?;
+    symlink(&external, profiles)?;
+    st.sync(std::slice::from_ref(&alias), &[], true)?;
+    assert_eq!(st.sources()?.len(), 1);
+    assert_eq!(st.sources()?[0]["error"], "FileNotFoundError");
+    assert_eq!(total(&st)?, 4400030);
+    st.sync(&[alias, outside], &[], true)?;
+    assert_eq!(st.sources()?.len(), 2);
     Ok(())
 }
 
@@ -360,6 +447,27 @@ fn wal_stamp_follows_resolved_database_name() -> Result<()> {
 }
 
 #[test]
+fn oversized_new_record_preserves_the_previous_snapshot() -> Result<()> {
+    let tmp = tempdir()?;
+    let roots = [tmp.path().to_owned()];
+    let db = source(tmp.path())?;
+    let mut store = Store::open(&tmp.path().join("store"))?;
+    store.sync(&roots, &[], true)?;
+    let original = store.rows()?;
+    for sql in [
+        "UPDATE sessions SET source=printf('%65536s','a')",
+        "UPDATE session_model_usage SET model=printf('%65536s','b') WHERE task=''",
+    ] {
+        db.execute(sql, [])?;
+        store.sync(&roots, &[], true)?;
+        assert_eq!(store.sources()?[0]["error"], "ValueError");
+        assert_eq!(store.rows()?, original);
+        db.execute_batch("UPDATE sessions SET source='desktop'")?;
+    }
+    Ok(())
+}
+
+#[test]
 fn invalid_measurements_do_not_replace_history_or_expose_raw_values() -> Result<()> {
     let tmp = tempdir()?;
     let roots = [tmp.path().to_owned()];
@@ -383,6 +491,64 @@ fn invalid_measurements_do_not_replace_history_or_expose_raw_values() -> Result<
         db.execute_batch("UPDATE session_model_usage SET first_seen=100,last_seen=110,reasoning_tokens=50000,estimated_cost_usd=1.3 WHERE task='';")?;
         st.sync(&roots, &[], true)?;
         assert!(st.sources()?[0]["error"].is_null());
+    }
+    Ok(())
+}
+
+#[test]
+fn observation_array_is_not_limited_like_a_fixed_record() -> Result<()> {
+    let tmp = tempdir()?;
+    let db = Connection::open(tmp.path().join("state.db"))?;
+    db.execute_batch(
+        "CREATE TABLE sessions(id,started_at,input_tokens,output_tokens);
+        INSERT INTO sessions VALUES('abc',100,6,9);",
+    )?;
+    let state = tmp.path().join("store");
+    let mut store = Store::open(&state)?;
+    store.sync(&[tmp.path().to_owned()], &[], true)?;
+    let cache = Connection::open(state.join("history.sqlite"))?;
+    let first: String = cache.query_row("SELECT pieces FROM series", [], |r| r.get(0))?;
+    let piece = &first[1..first.len() - 1];
+    let many = format!("[{}]", vec![piece; 512].join(","));
+    assert!(many.len() > 65536);
+    cache.execute(
+        "UPDATE series SET pieces=?,snapshot=json_set(snapshot,
+         '$.uncached',6*512,'$.output',9*512,'$.total',15*512)",
+        [many],
+    )?;
+    assert_eq!(store.rows()?.len(), 512);
+    assert_eq!(total(&store)?, 15 * 512);
+    let copy = tmp.path().join("copy");
+    hermes_analytics::migration::copy(&state, &copy)?;
+    assert_eq!(Store::open(&copy)?.rows()?, store.rows()?);
+    Ok(())
+}
+
+#[test]
+fn inconsistent_parts_cannot_be_reused_or_extended() -> Result<()> {
+    let dir = tempdir()?;
+    let roots = [dir.path().to_owned()];
+    let db = Connection::open(dir.path().join("state.db"))?;
+    db.execute_batch(
+        "CREATE TABLE sessions(id,started_at,input_tokens,output_tokens);
+         INSERT INTO sessions VALUES('test',100,7,0);",
+    )?;
+    let state = dir.path().join("store");
+    let mut store = Store::open(&state)?;
+    store.sync(&roots, &[], true)?;
+    let history = Connection::open(state.join("history.sqlite"))?;
+    history.execute("UPDATE series SET pieces='[]'", [])?;
+    for n in [7, 10, 5] {
+        db.execute("UPDATE sessions SET input_tokens=?", [n])?;
+        store.sync(&roots, &[], true)?;
+        assert_eq!(store.sources()?[0]["error"], "ValueError");
+        assert!(store.rows().is_err());
+        let stored: (i64, String) = history.query_row(
+            "SELECT json_extract(snapshot,'$.total'),pieces FROM series",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(stored, (7, "[]".to_owned()));
     }
     Ok(())
 }

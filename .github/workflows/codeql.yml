@@ -26,7 +26,8 @@ jobs:
       (github.event.pull_request.head.repo.full_name == github.repository &&
        (github.base_ref == 'integration' || github.head_ref == 'integration'))
     name: CodeQL (${{ matrix.language }})
-    runs-on: ${{ matrix.language == 'swift' && 'macos-26' || 'ubuntu-24.04' }}
+    # Исполнитель анализа отделён от arm64-сборщика комплекта. Цель компиляции та же.
+    runs-on: ${{ matrix.language == 'swift' && 'macos-26-intel' || 'ubuntu-24.04' }}
     timeout-minutes: 30
     permissions:
       contents: read
@@ -41,6 +42,8 @@ jobs:
           persist-credentials: false
       - name: Инициализировать анализ
         uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        env:
+          CODEQL_ACTION_FILE_COVERAGE_ON_PRS: ${{ matrix.language == 'swift' }}
         with:
           languages: ${{ matrix.language }}
           build-mode: ${{ matrix.language == 'swift' && 'manual' || 'none' }}
@@ -49,16 +52,22 @@ jobs:
             threat-models: local
       - name: Проверить Swift приложения, генератора значка и подтверждения без запуска
         if: matrix.language == 'swift'
+        shell: bash
         run: |
           xcrun swiftc -disallow-use-new-driver -target arm64-apple-macosx14.0 -O \
             -module-cache-path "$RUNNER_TEMP/codeql-swift-module-cache" \
             backend/macos/confirm-owner.swift -o "$RUNNER_TEMP/confirm-owner-codeql"
+          desktop_sources=(desktop/*.swift)
+          printf 'Swift desktop: %q\n' "${desktop_sources[@]}" >&2
           xcrun swiftc -disallow-use-new-driver -target arm64-apple-macosx14.0 -O -parse-as-library \
             -module-cache-path "$RUNNER_TEMP/codeql-swift-module-cache" \
-            desktop/*.swift -o "$RUNNER_TEMP/hermes-desktop-codeql"
+            "${desktop_sources[@]}" -o "$RUNNER_TEMP/hermes-desktop-codeql"
           xcrun swiftc -disallow-use-new-driver -target arm64-apple-macosx14.0 -O \
             -module-cache-path "$RUNNER_TEMP/codeql-swift-module-cache" \
             scripts/icon.swift -o "$RUNNER_TEMP/icon-codeql"
+          for name in confirm-owner hermes-desktop icon; do
+            xcrun lipo "$RUNNER_TEMP/$name-codeql" -verify_arch arm64
+          done
       - name: Проанализировать и загрузить результаты
         uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:

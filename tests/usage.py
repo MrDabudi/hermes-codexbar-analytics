@@ -114,7 +114,16 @@ def compare(expected, received, today):
         assert project(expected[group]) == project(actual), group
 
 
-def main(binary):
+def main():
+    work = Path.cwd()
+    app = work / "rc/app"
+    binary = app / "hermes-analytics"
+    folders = (work / "rc", app, app / "web")
+    inputs = (binary, app / "pricing-routes.json", app / "web/index.html")
+    if work.stat().st_mode & 0o077 or any(p.is_symlink() or not p.is_dir() for p in folders):
+        sys.exit("Нет обычных файлов комплекта rc.")
+    if any(p.is_symlink() or not p.is_file() for p in inputs):
+        sys.exit("Нет обычных файлов комплекта rc.")
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         state = root / "candidate"
@@ -122,7 +131,6 @@ def main(binary):
         now = int(time.time())
         today = dt.datetime.fromtimestamp(now, dt.UTC).date()
         reference = json.loads(FIXTURE.read_text())
-        app = binary.parent
         files = [src / "state.db", src / "profiles" / "nested" / "state.db"]
         for path, n in zip(files, (2600, 400), strict=True):
             seed(path, n, now)
@@ -217,6 +225,6 @@ def main(binary):
 
 
 if __name__ == "__main__":
-    if not __debug__ or len(sys.argv) != 2:
-        sys.exit("Запускайте тест без -O и с путём к программе из пакета.")
-    main(Path(sys.argv[1]).resolve(strict=True))
+    if not __debug__ or len(sys.argv) != 1:
+        sys.exit("Запустите через tests/package.py без -O.")
+    main()

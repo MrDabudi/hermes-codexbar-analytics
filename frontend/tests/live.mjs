@@ -6,7 +6,12 @@ import { createInterface } from "node:readline";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import assert from "node:assert/strict";
-import vm from "node:vm";
+import { randomBytes } from "node:crypto";
+import { plugin } from "./provider.mjs";
+import "../codexbar/hermes-analytics.js";
+
+assert.equal(plugin.id, "hermes-analytics");
+assert(!("defineProvider" in globalThis));
 const dir = mkdtempSync("/tmp/ha-");
 const state = dir + "/state",
   src = dir + "/synthetic";
@@ -34,6 +39,9 @@ const cfg = {
   ],
 };
 writeFileSync(state + "/settings.json", JSON.stringify(cfg), { mode: 0o600 });
+// Ключ только этой синтетической службы; HTTP не получает содержимое файла.
+const token = randomBytes(32).toString("base64url");
+writeFileSync(state + "/card", token, { mode: 0o600, flag: "wx" });
 let child, url;
 async function start() {
   child = spawn(
@@ -55,6 +63,8 @@ async function start() {
   const lines = createInterface({ input: child.stdout });
   const res = await Promise.race([once(lines, "line"), once(child, "exit")]);
   assert.equal(typeof res[0], "string", "No local service");
+  assert.match(res[0], /^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}$/);
+  assert.equal(new URL(res[0]).origin, res[0]);
   if (url) assert.equal(res[0], url);
   url = res[0];
   lines.close();
@@ -168,7 +178,66 @@ try {
   await start();
   await summary(true);
   console.log("service restart ok, key retained");
+  const requests = [];
+  function recordRequest(req) {
+    const path = new URL(req.url()).pathname;
+    if (!path.startsWith("/api/")) return;
+    requests.push(path === "/api/v2/access/challenge"
+      ? req.postDataJSON().purpose
+      : `${req.method()} ${path}`);
+  }
+  const overviewResponse = (status) => page.waitForResponse(
+    (r) => r.url().startsWith(url + "/api/v1/overview?") && r.status() === status,
+  );
+  // При первом чтении открытая вкладка сама входит и повторяет только GET.
+  page.on("request", recordRequest);
+  await stop();
+  await start();
+  const expired = overviewResponse(401), renewed = overviewResponse(200);
+  await button("Обновить").click();
+  await expired;
+  assert.equal((await (await renewed).json()).summary.total, stats.summary.total);
+  assert.deepEqual(requests, [
+    "GET /api/v1/overview", "login", "POST /api/v2/access/finish", "GET /api/v1/overview",
+  ]);
+  console.log("expired overview GET, automatic sign-in and one retry: OK");
   await button("Настройки").click();
+  await button("Отозвать").waitFor();
+  const interval = page.getByLabel("Сбор, сек.");
+  assert.equal(await interval.inputValue(), String(cfg.interval));
+  await interval.fill("90");
+  // Старая вкладка: первым после перезапуска уходит POST, а не безопасное чтение.
+  requests.length = 0;
+  await stop();
+  await start();
+  const rejected = page.waitForResponse(
+    (r) => r.url() === url + "/api/v1/settings" && r.request().method() === "POST",
+  );
+  await button("Сохранить").click();
+  assert.equal((await rejected).status(), 401);
+  await page.locator(".gate [role=alert]").waitFor();
+  assert.deepEqual(requests, ["POST /api/v1/settings"]);
+  assert.equal(await page.locator("nav").count(), 0);
+  assert(await button("Войти снова").isVisible(), "No sign-in after rejected write");
+  assert.match(await page.getByRole("alert").innerText(), /не отправит их повторно/);
+  assert.equal(await button("Доверять этому браузеру").count(), 0);
+  await button("EN").click();
+  await button("Sign in again").waitFor();
+  assert.equal(await button("Trust this browser").count(), 0);
+  await button("RU").click();
+  const overview = overviewResponse(200);
+  await button("Войти снова").click();
+  await overview;
+  assert.deepEqual(requests, [
+    "POST /api/v1/settings", "login", "POST /api/v2/access/finish", "GET /api/v1/overview",
+  ]);
+  await button("Настройки").click();
+  await interval.waitFor();
+  assert.equal(await interval.inputValue(), String(cfg.interval));
+  assert.equal(JSON.parse(readFileSync(state + "/settings.json", "utf8")).interval, cfg.interval);
+  assert(requests.slice(4).every((request) => request.startsWith("GET ")));
+  page.off("request", recordRequest);
+  console.log("rejected settings POST, trusted sign-in without replay: OK");
   await button("EN").click();
   await button("Revoke").click();
   await button("Confirm revocation").click();
@@ -180,19 +249,17 @@ try {
   console.log(
     "trusted login, reports, settings, revoke, no external traffic: OK",
   );
-  let plugin;
-  vm.runInNewContext(readFileSync("codexbar/hermes-analytics.js", "utf8"), {
-    defineProvider: (p) => (plugin = p),
-  });
-  const token = readFileSync(state + "/card", "utf8").trim();
+  assert(readFileSync(state + "/card", "utf8") === token, "card changed");
   const ctx = {
     settings: {
       get: (k) => (k === "BASE_URL" ? url : k === "PERIOD" ? "7d" : null),
     },
     http: {
       getJSON: async (u) => {
-        assert.equal(new URL(u).origin, url);
+        const endpoint = url + "/api/v1/codexbar?period=7d";
+        assert(u === endpoint || u === endpoint + "&prices=reference");
         const r = await fetch(u, {
+          redirect: "error",
           headers: { Authorization: "Bearer " + token },
         });
         assert.equal(r.status, 200);
