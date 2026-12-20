@@ -178,7 +178,66 @@ try {
   await start();
   await summary(true);
   console.log("service restart ok, key retained");
+  const requests = [];
+  function recordRequest(req) {
+    const path = new URL(req.url()).pathname;
+    if (!path.startsWith("/api/")) return;
+    requests.push(path === "/api/v2/access/challenge"
+      ? req.postDataJSON().purpose
+      : `${req.method()} ${path}`);
+  }
+  const overviewResponse = (status) => page.waitForResponse(
+    (r) => r.url().startsWith(url + "/api/v1/overview?") && r.status() === status,
+  );
+  // При первом чтении открытая вкладка сама входит и повторяет только GET.
+  page.on("request", recordRequest);
+  await stop();
+  await start();
+  const expired = overviewResponse(401), renewed = overviewResponse(200);
+  await button("Обновить").click();
+  await expired;
+  assert.equal((await (await renewed).json()).summary.total, stats.summary.total);
+  assert.deepEqual(requests, [
+    "GET /api/v1/overview", "login", "POST /api/v2/access/finish", "GET /api/v1/overview",
+  ]);
+  console.log("expired overview GET, automatic sign-in and one retry: OK");
   await button("Настройки").click();
+  await button("Отозвать").waitFor();
+  const interval = page.getByLabel("Сбор, сек.");
+  assert.equal(await interval.inputValue(), String(cfg.interval));
+  await interval.fill("90");
+  // Старая вкладка: первым после перезапуска уходит POST, а не безопасное чтение.
+  requests.length = 0;
+  await stop();
+  await start();
+  const rejected = page.waitForResponse(
+    (r) => r.url() === url + "/api/v1/settings" && r.request().method() === "POST",
+  );
+  await button("Сохранить").click();
+  assert.equal((await rejected).status(), 401);
+  await page.locator(".gate [role=alert]").waitFor();
+  assert.deepEqual(requests, ["POST /api/v1/settings"]);
+  assert.equal(await page.locator("nav").count(), 0);
+  assert(await button("Войти снова").isVisible(), "No sign-in after rejected write");
+  assert.match(await page.getByRole("alert").innerText(), /не отправит их повторно/);
+  assert.equal(await button("Доверять этому браузеру").count(), 0);
+  await button("EN").click();
+  await button("Sign in again").waitFor();
+  assert.equal(await button("Trust this browser").count(), 0);
+  await button("RU").click();
+  const overview = overviewResponse(200);
+  await button("Войти снова").click();
+  await overview;
+  assert.deepEqual(requests, [
+    "POST /api/v1/settings", "login", "POST /api/v2/access/finish", "GET /api/v1/overview",
+  ]);
+  await button("Настройки").click();
+  await interval.waitFor();
+  assert.equal(await interval.inputValue(), String(cfg.interval));
+  assert.equal(JSON.parse(readFileSync(state + "/settings.json", "utf8")).interval, cfg.interval);
+  assert(requests.slice(4).every((request) => request.startsWith("GET ")));
+  page.off("request", recordRequest);
+  console.log("rejected settings POST, trusted sign-in without replay: OK");
   await button("EN").click();
   await button("Revoke").click();
   await button("Confirm revocation").click();

@@ -188,14 +188,24 @@ test("synthetic restart: concurrent reads renew once; a rejected settings write 
   expect(logins).toBe(2);
   await expect(client.save({})).rejects.toMatchObject({ status: 401 });
   expect(writes).toBe(1);
-  await client.login();
+  expect(logins).toBe(2);
+  expect(client.device).toBeUndefined();
+  expect(lock).toHaveBeenCalledExactlyOnceWith("interrupted");
+  expect(await client.login()).toBe(true);
+  expect(writes).toBe(1);
   await client.revoke("browser");
   expect(revoked).toBe(true);
-  expect(lock).toHaveBeenCalled();
+  expect(lock).toHaveBeenLastCalledWith("denied");
   expect(await client.login()).toBe(false);
 });
-test("lost response to self-revoke always clears private state and local key", async () => {
-  vi.stubGlobal("fetch", async (path: string) => {
+test.each([
+  ["browser", 401, "denied"],
+  ["browser", 503, "denied"],
+  ["other", 401, "interrupted"],
+  ["other", 403, "denied"],
+] as const)("revoke %s (%i): lock once, forget only on self-revoke", async (id, status, reason) => {
+  let attempts = 0;
+  vi.stubGlobal("fetch", async (path: string, init: RequestInit) => {
     if (path.endsWith("/challenge"))
       return Response.json({ id: "i", challenge: "AAEC", phrase: "match" });
     if (path.endsWith("/finish"))
@@ -204,12 +214,17 @@ test("lost response to self-revoke always clears private state and local key", a
         deviceId: "browser",
         expiresIn: 60,
       });
-    return new Response(null, { status: 503 });
+    expect(path).toBe("/api/v2/access/revoke");
+    expect(JSON.parse(String(init.body))).toEqual({ id });
+    attempts++;
+    return new Response(null, { status });
   });
   const locked = vi.fn();
   const access = new Access(locked);
   await access.enroll(() => {});
-  await expect(access.revoke("browser")).rejects.toMatchObject({ status: 503 });
-  expect(locked).toHaveBeenCalled();
-  expect(await access.login()).toBe(false);
+  await expect(access.revoke(id)).rejects.toMatchObject({ status });
+  expect(locked).toHaveBeenCalledExactlyOnceWith(reason);
+  expect(access.device).toBeUndefined();
+  expect(await access.login()).toBe(id !== "browser");
+  expect(attempts).toBe(1);
 });

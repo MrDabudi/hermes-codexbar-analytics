@@ -65,6 +65,7 @@ async function request<T>(
   return response.json();
 }
 type Session = { deviceId: string; token: string; expiresIn: number };
+type LockReason = "interrupted" | "denied";
 type Purpose = "login" | "enroll";
 type Challenge = { id: string; challenge: string; phrase: string };
 interface MacIdentity {
@@ -88,7 +89,7 @@ export class Access {
   private windowKeys?: CryptoKeyPair;
   private deadline = 0;
   private epoch = 0;
-  constructor(private lock: () => void) {}
+  constructor(private lock: (reason: LockReason) => void) {}
   get desktop() {
     return !!this.mac;
   }
@@ -181,12 +182,16 @@ export class Access {
         this.pending = undefined;
       }));
   }
-  clear() {
+  private clear(reason: LockReason) {
     this.epoch++;
     this.session = undefined;
-    this.lock();
+    this.lock(reason);
   }
-  private async protectedRequest<T>(path: string, body?: object): Promise<T> {
+  private async protectedRequest<T>(
+    path: string,
+    body?: object,
+    selfRevoke = false,
+  ): Promise<T> {
     const epoch = this.epoch;
     try {
       if (!this.session) throw new HttpError(401);
@@ -212,12 +217,14 @@ export class Access {
       if (epoch !== this.epoch) throw new Error("locked");
       return result;
     } catch (error) {
+      // Self-revocation always locks in revoke(), even if the response is lost.
       if (
+        !selfRevoke &&
         epoch === this.epoch &&
         error instanceof HttpError &&
         [401, 403].includes(error.status)
       )
-        this.clear();
+        this.clear(body && error.status === 401 ? "interrupted" : "denied");
       throw error;
     }
   }
@@ -238,12 +245,13 @@ export class Access {
       const result = await this.protectedRequest<{ revoked: boolean }>(
         base + "revoke",
         { id },
+        self,
       );
       if (result.revoked !== true) throw new Error("revoke");
     } finally {
       // Ответ мог пропасть после записи: при самоотзыве локальный доступ закрывается в любом случае.
       if (self) {
-        this.clear();
+        this.clear("denied");
         if (this.mac) {
           this.temporaryMac = false;
           await this.mac.postMessage("forget");

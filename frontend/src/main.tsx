@@ -46,10 +46,10 @@ function Shell({
 }) {
   const t = useText();
   const [state, set] = useState<
-    "checking" | "new" | "denied" | "declined" | "blocked" | "busy" | "error" | "open"
+    "checking" | "new" | "denied" | "interrupted" | "declined" | "blocked" | "busy" | "error" | "open"
   >("checking");
   const [phrase, show] = useState("");
-  const [api] = useState(() => new Access(() => set("denied")));
+  const [api] = useState(() => new Access(set));
   const desktop = api.desktop;
   async function connect(enroll = false) {
     set("checking");
@@ -137,6 +137,18 @@ function Shell({
                   </div>
                 ) : state === "checking" ? (
                   <Busy />
+                ) : state === "interrupted" ? (
+                  <>
+                    <p role="alert">
+                      {t(
+                        "Сеанс прерван. Войдите снова и проверьте, применились ли изменения. Панель не отправит их повторно.",
+                        "Your session ended. Sign in again and check whether your changes took effect. The dashboard won’t resubmit them.",
+                      )}
+                    </p>
+                    <Button onClick={() => connect()}>
+                      {t("Войти снова", "Sign in again")}
+                    </Button>
+                  </>
                 ) : (
                   <>
                     {state === "error" && (desktop ? (
