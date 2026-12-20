@@ -67,9 +67,13 @@ fn invalid_history_cannot_override_report_fields_or_return_a_prefix() -> Result<
     let root = tmp.path().to_owned();
     let _writer = source(&root)?;
     for (index, sql) in [
+        "UPDATE sessions SET meta=json_remove(meta,'$.start')",
+        "UPDATE sessions SET meta=json_set(meta,'$.start',-1)",
+        "UPDATE sessions SET meta=json_set(meta,'$.start',4102444800)",
         "UPDATE sessions SET meta=json_set(meta,'$.model','other')",
         "UPDATE series SET snapshot=json_set(snapshot,'$.route',42)",
         "UPDATE series SET pieces=json_set(pieces,'$[0].sid','other')",
+        "UPDATE series SET pieces=json_set(pieces,'$[0].time',1e100)",
         "UPDATE series SET pieces=json_set(pieces,'$[0].total',json('false'))",
         "UPDATE series SET pieces=pieces || ' true'",
         "UPDATE sessions SET meta=meta || printf('%65536s','')",

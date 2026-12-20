@@ -104,7 +104,7 @@ pub(super) fn label(s: &str) -> String {
 fn text(v: &Value, default: &str) -> String {
     label(v.as_str().filter(|s| !s.is_empty()).unwrap_or(default))
 }
-fn timestamp(t: &Value) -> Result<f64> {
+pub(super) fn timestamp(t: &Value) -> Result<f64> {
     t.as_f64()
         .filter(|v| (0.0..4102444800.0).contains(v))
         .ok_or_else(|| anyhow!("timestamp"))
